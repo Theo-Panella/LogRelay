@@ -91,3 +91,16 @@ Os relógios do cliente e do servidor também precisam estar sincronizados (NTP)
 - [x] Validar o formato do batch (3 campos) para evitar `IndexError`
 - [x] Parar de enviar a chave no header `Authorization` quando o HMAC estiver funcionando
 - [x] Remover os `print` que exibiam a assinatura esperada no log
+- [x] Importar `json` no main.py e serializar o payload antes do `basic_publish`
+- [x] Não engolir exceções no `recebe_log` (responder `502` em vez de retornar `None`)
+- [x] Fechar a conexão com o RabbitMQ depois de publicar
+- [x] Publicar um log por mensagem (antes a lista acumulada era reenviada a cada iteração)
+- [x] Usar a mesma capitalização na exchange e na routing key (`ex_apache` / `apache`)
+- [ ] Renomear as variáveis do RabbitMQ no `.env` com prefixo (`RABBITMQ_HOST`, `RABBITMQ_PORT`, `RABBITMQ_USER`, `RABBITMQ_PASSWORD`); `USER` conflita com a variável do sistema e `SERVER-PORT` tem hífen
+- [ ] Falhar na inicialização se alguma variável do RabbitMQ não estiver definida (igual à `SECRET_KEY`)
+- [ ] Validar o `servico` contra uma lista de serviços permitidos na `integridade_batch`, para recusar o batch inteiro com `400` antes de publicar qualquer coisa
+- [ ] Abrir uma única conexão com o RabbitMQ por requisição (hoje abre uma por log)
+- [ ] Remover a instância desnecessária `params = RabbitmqParams()` (usar os atributos da classe ou montar a URL uma vez)
+- [ ] Trocar o `pika` bloqueante por `aio-pika` (ou rodar o envio em thread) para não travar o event loop
+- [ ] Remover ou atualizar o `app/rabbitmq_sender.py` (script de teste com credenciais fixas no código)
+- [ ] Documentar no README a configuração do RabbitMQ: variáveis do `.env`, exchanges/bindings esperados e como conectar o container `web` à rede do RabbitMQ

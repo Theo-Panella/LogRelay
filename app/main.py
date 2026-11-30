@@ -6,6 +6,8 @@ from dotenv import load_dotenv
 import os
 import hashlib
 import hmac
+import json
+import pika
 
 load_dotenv() 
 
@@ -28,6 +30,12 @@ class log_padronizado(BaseModel):
     raw_log: str
     servico: str
     nome_pattern: str
+
+class RabbitmqParams():
+    localhost = os.getenv("SERVER")
+    user      = os.getenv("RABBIT-USER")
+    passwd    = os.getenv("PASSWORD")
+    port      = os.getenv("SERVER-PORT")
 
 """
 TimeStamp:    [Mon Dec 05 05:50:50 2032] 
@@ -83,11 +91,27 @@ async def recebe_log(log: log_recebido, ib: str = Depends(integridade_batch)):
                 "nome_pattern": log.batch[post_batch][2]
             }
             resultado.append(padronizado)
-        print(resultado)
+            await envia_rabbit(padronizado, padronizado["servico"])
         return resultado
 
     except Exception as error:
-        print(f"Erro: {error}")
+        print(f"Erro: {error!r}")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Falha ao enviar logs para o RabbitMQ",
+        )
+
+async def envia_rabbit(payload,servico):
+    params = RabbitmqParams()
+
+    url_params = pika.URLParameters(f"amqp://{params.user}:{params.passwd}@{params.localhost}:{params.port}/")
+    connection = pika.Connection(url_params)
+    try:
+        channel = connection.channel()
+        channel.basic_publish(exchange=f'ex_{servico.lower()}', routing_key=f'{servico.lower()}', body=json.dumps(payload))
+    finally:
+        connection.close()
+    return True
 
 @app.get("/")
 def ler_log():
