@@ -102,5 +102,4 @@ Os relógios do cliente e do servidor também precisam estar sincronizados (NTP)
 - [ ] Abrir uma única conexão com o RabbitMQ por requisição (hoje abre uma por log)
 - [ ] Remover a instância desnecessária `params = RabbitmqParams()` (usar os atributos da classe ou montar a URL uma vez)
 - [ ] Trocar o `pika` bloqueante por `aio-pika` (ou rodar o envio em thread) para não travar o event loop
-- [ ] Remover ou atualizar o `app/rabbitmq_sender.py` (script de teste com credenciais fixas no código)
 - [ ] Documentar no README a configuração do RabbitMQ: variáveis do `.env`, exchanges/bindings esperados e como conectar o container `web` à rede do RabbitMQ
