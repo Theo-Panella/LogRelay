@@ -1,13 +1,15 @@
 from fastapi import FastAPI,  status, HTTPException, Depends, Security, Header, Request
 from fastapi.security import APIKeyHeader
 from datetime import datetime, timezone
+from contextlib import asynccontextmanager
 from pydantic import BaseModel
 from dotenv import load_dotenv
+import asyncio
 import os
 import hashlib
 import hmac
 import json
-import pika
+import aio_pika
 
 load_dotenv() 
 
@@ -17,10 +19,25 @@ if not os.getenv("SECRET_KEY"):
     print("=="*10)
     raise SystemExit()
 
-app = FastAPI()
 secret_key = os.getenv("SECRET_KEY")
 api_assinatura_header = APIKeyHeader(name="Signature", auto_error=False)
 time_stamp_received = APIKeyHeader(name="TimeStamp", auto_error=False)
+
+# Fila FIFO em memória: o endpoint enfileira, o worker consome o mais antigo primeiro
+fila: asyncio.Queue[list[dict]] = asyncio.Queue()
+INTERVALO_RETRY = 5  # segundos entre tentativas quando o RabbitMQ falha
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    tarefa_worker = asyncio.create_task(worker())
+    yield
+    tarefa_worker.cancel()
+    try:
+        await tarefa_worker
+    except asyncio.CancelledError:
+        pass
+
+app = FastAPI(lifespan=lifespan)
 
 class log_recebido(BaseModel):
     batch: dict[str, list[str]]
@@ -80,38 +97,64 @@ async def integridade_batch(log: log_recebido):
 
 @app.post("/",response_model=list[log_padronizado], dependencies=[Depends(verify_auth)])
 async def recebe_log(log: log_recebido, ib: str = Depends(integridade_batch)):
-    resultado = [] 
-    try:
-        timestamp_atual = datetime.now(timezone.utc).isoformat()
-        for post_batch in log.batch:
-            padronizado = {
-                "TimeStamp_API": timestamp_atual,
-                "raw_log": log.batch[post_batch][0],
-                "servico": log.batch[post_batch][1],
-                "nome_pattern": log.batch[post_batch][2]
-            }
-            resultado.append(padronizado)
-            await envia_rabbit(padronizado, padronizado["servico"])
-        return resultado
+    resultado = []
+    timestamp_atual = datetime.now(timezone.utc).isoformat()
+    for post_batch in log.batch:
+        padronizado = {
+            "TimeStamp_API": timestamp_atual,
+            "raw_log": log.batch[post_batch][0],
+            "servico": log.batch[post_batch][1],
+            "nome_pattern": log.batch[post_batch][2]
+        }
+        resultado.append(padronizado)
+    fila.put_nowait(resultado)  # o batch inteiro vira um item da fila
+    return resultado
 
-    except Exception as error:
-        print(f"Erro: {error!r}")
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Falha ao enviar logs para o RabbitMQ",
-        )
 
-async def envia_rabbit(payload,servico):
+async def worker():
     params = RabbitmqParams()
-
-    url_params = pika.URLParameters(f"amqp://{params.user}:{params.passwd}@{params.localhost}:{params.port}/")
-    connection = pika.Connection(url_params)
+    url_params = f"amqp://{params.user}:{params.passwd}@{params.localhost}:{params.port}/"
+    connection = None
+    channel = None
+    exchanges: dict[str, aio_pika.abc.AbstractExchange] = {}  # cache: 1 consulta ao RabbitMQ por serviço
     try:
-        channel = connection.channel()
-        channel.basic_publish(exchange=f'ex_{servico.lower()}', routing_key=f'{servico.lower()}', body=json.dumps(payload))
+        while True:
+            lote = await fila.get()  # bloqueia até ter item; retorna o batch mais antigo
+            while True:
+                try:
+                    if connection is None or connection.is_closed:
+                        connection = await aio_pika.connect_robust(url_params)
+                        channel = None
+                    if channel is None or channel.is_closed:
+                        channel = await connection.channel()
+                        exchanges.clear()  # exchanges pertencem ao canal antigo
+                    await envia_lote(channel, exchanges, lote)
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    # Reenvia o batch inteiro: o que já tinha sido confirmado chega duplicado (at-least-once)
+                    print(f"Erro ao enviar para o RabbitMQ: {error!r} - nova tentativa em {INTERVALO_RETRY}s "
+                          f"({fila.qsize()} batches aguardando)")
+                    exchanges.clear()
+                    await asyncio.sleep(INTERVALO_RETRY)
+            fila.task_done()
     finally:
-        connection.close()
-    return True
+        if connection is not None and not connection.is_closed:
+            await connection.close()
+
+
+async def envia_lote(channel: aio_pika.abc.AbstractChannel,
+                     exchanges: dict[str, aio_pika.abc.AbstractExchange],
+                     lote: list[dict]):
+    publicacoes = []
+    for payload in lote:
+        servico = payload["servico"].lower()
+        if servico not in exchanges:
+            exchanges[servico] = await channel.get_exchange(f"ex_{servico}")
+        message = aio_pika.Message(body=json.dumps(payload).encode("utf-8"), content_type="application/json")
+        publicacoes.append(exchanges[servico].publish(message, routing_key=f"{servico}_key"))
+    await asyncio.gather(*publicacoes)
 
 @app.get("/")
 def ler_log():
