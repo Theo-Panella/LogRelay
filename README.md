@@ -71,13 +71,13 @@ Carga inicial com **[MiniMim](https://github.com/Theo-Panella/MiniMim)** sobre o
 
 | Etapa | Tempo |
 |---|---|
-| **Tempo total** (início do `minicli -l` até a última mensagem chegar no RabbitMQ) | **4,24 s** |
+| **throughput** do agente (MiniMim → LogRelay) | ~6.700 logs/s |
+| **throughput** do worker (LogRelay → RabbitMQ) | ~5.700 logs/s |
+| Tempo total (início do `minicli -l` até a última mensagem chegar no RabbitMQ) | **4,24 s** |
 | Agente termina de ler, filtrar e enviar tudo | 3,58 s |
 | Chegada de um batch na API (agente envia → API recebe) | mediana 1,3 ms, p95 3,2 ms |
 | Ida e volta do POST (envio → resposta da API) | mediana 2,1 ms, p95 4,6 ms |
 | Batch completo no RabbitMQ (agente envia → última mensagem do batch chega) | mediana 0,5 s, máx 0,8 s |
-| Vazão do agente (MiniMim → LogRelay) | ~6.700 logs/s |
-| Vazão do worker (LogRelay → RabbitMQ) | ~5.700 logs/s |
 
 Todos os batches tiveram resposta `200`, as 23.452 mensagens chegaram ao RabbitMQ e a ordem dos batches foi preservada.
 
