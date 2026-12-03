@@ -1,128 +1,139 @@
 # LogRelay
 
-API simples para receber e processar logs padronizados.
+API que recebe logs em lote, autentica por HMAC, padroniza e publica no RabbitMQ.
 
-## Funcionalidades
+É o meio de um pipeline de coleta formado por dois projetos de **Theo Panella** e um RabbitMQ:
 
-- Recebimento de logs em lote
-- Padronização de formato de logs
-- Suporte a múltiplos serviços
+```
+MiniMim (agente) ──POST batch + HMAC──▶ LogRelay ──fila em memória──▶ worker ──AMQP──▶ ex_<servico> ──▶ fila <servico>
+```
 
-## Instalação
+O [MiniMim](https://github.com/Theo-Panella/MiniMim) lê os arquivos de log, filtra por regex e envia batches de até 100 linhas. O LogRelay valida o batch, enfileira e responde na hora; a publicação no RabbitMQ acontece em segundo plano.
+
+## Como rodar
+
+### Configuração
+
+Crie um `.env` na raiz:
+
+```env
+SECRET_KEY=chave-compartilhada-com-o-agente
+SERVER=host-do-rabbitmq
+SERVER-PORT=5672
+RABBIT-USER=usuario
+PASSWORD=senha
+```
+
+No RabbitMQ, cada serviço precisa de um exchange `ex_<servico>` (direct) ligado à sua fila pela routing key `<servico>_key`, em minúsculas (ex.: `ex_apache`, `apache_key`). O LogRelay não cria os exchanges.
+
+### Com Docker
+
+```bash
+docker compose up --build
+```
+
+Para o agente e o RabbitMQ alcançarem a API, os três containers precisam estar na mesma rede:
+
+```bash
+docker network create shared-net
+docker network connect shared-net web
+docker network connect shared-net <container-do-agente>
+docker network connect shared-net <container-do-rabbitmq>
+```
+
+Refaça o `connect` sempre que um container for recriado. No agente, a API fica em `http://web:8000`.
 
 ### Sem Docker
+
 ```bash
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
+fastapi run app/main.py
 ```
 
-### Com Docker
-```bash
-docker-compose build
-docker-compose up
-```
+A API fica em `http://localhost:8000`.
 
-A API estará disponível em `http://localhost:8000`
+> Rode com **um processo** (sem `--workers` nem `--reload`). A fila fica na memória do processo: com vários processos a ordem dos batches se perde, e cada reinício descarta o que ainda não foi publicado.
 
-## Uso
+## API
 
-### Sem Docker
-```bash
-uvicorn main:app --reload
-```
-
-### Com Docker
-A API inicia automaticamente quando você executa `docker-compose up`
-
-## Comunicação com o Agent (Docker)
-
-Este projeto roda como um serviço chamado `web` em um container Docker. Se você tem um `agent` em outro projeto que precisa se comunicar com esta API:
-
-```bash
-docker network connect public web
-docker network connect public agent
-```
-
-Isso conecta ambos os containers à mesma rede Docker chamada `public`, permitindo que um acesse o outro via hostname. Agora:
-- Do agent, você acessa a API usando: `http://web:8000`
-- A resolução de DNS funciona automaticamente dentro da rede Docker
-
-## Endpoints
-
-- `POST /` - Recebe logs em lote
-- `GET /` - Verifica status da API
-
-## Desempenho de ponta a ponta
-
-O LogRelay faz parte de um pipeline de coleta de logs formado por duas ferramentas desenvolvidas por **Theo Panella**, ligadas a um RabbitMQ:
-
-- **[MiniMim](https://github.com/Theo-Panella/MiniMim)**: agente de coleta. O **[MiniMim](https://github.com/Theo-Panella/MiniMim)** lê os arquivos de log, classifica cada linha com as regras regex do `filter.yaml`, junta as linhas aceitas em batches de até 100 logs, assina cada batch com HMAC e envia para o LogRelay.
-- **[LogRelay](https://github.com/Theo-Panella/LogRelay)** (este projeto): valida a assinatura e o formato do batch, padroniza cada log, coloca o batch numa fila FIFO em memória e responde na hora. Um worker assíncrono pega o batch mais antigo e publica cada log no exchange `ex_<servico>` do RabbitMQ.
-- **RabbitMQ**: roteia cada log para a fila do seu serviço (`ex_apache` → `apache`, `ex_openssh` → `openssh`).
-
-```
-MiniMim (minicli -l) ──POST batch + HMAC──▶ LogRelay ──fila FIFO──▶ worker ──AMQP──▶ RabbitMQ ex_<servico> ──▶ fila <servico>
-```
-
-### Resultado
-
-Carga inicial com **[MiniMim](https://github.com/Theo-Panella/MiniMim)** sobre os logs de amostra Apache do MiniMim: 40 arquivos, ~78 mil linhas, das quais **23.452** são aceitas pelos filtros, em **235 batches**.
-
-| Etapa | Tempo |
+| Rota | O que faz |
 |---|---|
-| **throughput** do agente (MiniMim → LogRelay) | ~6.700 logs/s |
-| **throughput** do worker (LogRelay → RabbitMQ) | ~5.700 logs/s |
-| Tempo total (início do `minicli -l` até a última mensagem chegar no RabbitMQ) | **4,24 s** |
-| Agente termina de ler, filtrar e enviar tudo | 3,58 s |
-| Chegada de um batch na API (agente envia → API recebe) | mediana 1,3 ms, p95 3,2 ms |
-| Ida e volta do POST (envio → resposta da API) | mediana 2,1 ms, p95 4,6 ms |
-| Batch completo no RabbitMQ (agente envia → última mensagem do batch chega) | mediana 0,5 s, máx 0,8 s |
+| `POST /` | Recebe um batch de logs |
+| `GET /` | Status da API |
 
-Todos os batches tiveram resposta `200`, as 23.452 mensagens chegaram ao RabbitMQ e a ordem dos batches foi preservada.
+Corpo do `POST`: cada item do batch tem a linha original, o serviço e o nome da regra.
 
-### Como as peças chegaram nesse resultado
+```json
+{"batch": {"0": ["[Sun Dec 04 06:43:34 2005] [notice] workerEnv.init() ok", "Apache", "teste-2"]}}
+```
 
-- **O MiniMim agrupa em batches de 100.** Assim são 235 requisições em vez de 23 mil, e cada POST leva só ~2 ms.
-- **O LogRelay responde antes de publicar.** O endpoint só valida e enfileira o batch; quem fala com o RabbitMQ é o worker, em segundo plano. Por isso a chegada na API fica na casa de 1 ms e o agente não espera o RabbitMQ.
-- **O worker publica o batch inteiro de uma vez.** As 100 publicações são disparadas juntas e as confirmações do RabbitMQ (*publisher confirms*) são esperadas em conjunto, com uma única conexão e um único canal reaproveitados. O exchange de cada serviço é consultado uma vez e guardado. Antes dessas mudanças, o worker publicava uma mensagem por vez e consultava o exchange a cada log: o tempo total era **9,20 s**, e o worker publicava ~2.600 logs/s.
-- **O roteamento é feito log a log.** Um batch pode misturar serviços (ex.: Apache e OpenSSH); cada log vai para o exchange do próprio serviço.
+Headers obrigatórios:
 
-Se o RabbitMQ falhar no meio de um batch, o worker reenvia o batch inteiro: nenhuma mensagem se perde, mas algumas podem chegar duplicadas (*at-least-once*).
+- `TimeStamp`: data e hora do envio em ISO 8601 **com fuso horário**
+- `Signature`: HMAC-SHA256 em hexadecimal, calculado com a `SECRET_KEY` sobre `corpo_bruto + TimeStamp`
+
+A API responde `401` se a autenticação falhar (inclusive `TimeStamp` a 5 minutos ou mais do relógio do servidor) e `400` se algum item não tiver os 3 campos. Veja [teste.py](teste.py) para um cliente de exemplo.
+
+## Mensagens no RabbitMQ
+
+O worker publica **uma mensagem por serviço em cada batch**: uma lista JSON com os logs daquele serviço, na ordem de chegada. Um batch com 60 logs Apache e 40 OpenSSH vira duas mensagens.
+
+```json
+[
+  {"TimeStamp_API": "2026-12-03T14:15:02.120391+00:00", "raw_log": "...", "servico": "Apache", "nome_pattern": "teste-2"}
+]
+```
+
+Se o envio falhar, o worker tenta o batch inteiro de novo a cada 5 s, então o consumidor pode receber logs duplicados.
+
+**Quando um log pode se perder:** a API responde `200` antes de publicar, então batches ainda na fila se perdem se o processo cair. As mensagens também não são marcadas como persistentes, e se perdem se o RabbitMQ reiniciar.
+
+## Desempenho
+
+### Carga real com o MiniMim
+
+23.452 logs Apache (aceitos de ~78 mil linhas) em 235 batches. Rodada mediana de cinco:
+
+| Medida | Resultado |
+|---|---|
+| Tempo total, do início do `minicli -l` ao último log no RabbitMQ | **3,03 s** (faixa: 2,70 a 3,48 s) |
+| Throughput do agente | ~7.700 logs/s |
+| Throughput do worker | ~8.200 logs/s |
+| Ida e volta do POST | mediana 1,8 ms, p95 3,0 ms |
+| Batch do envio pelo agente até o RabbitMQ | mediana 2,8 ms, máx 8,6 ms |
+
+O gargalo é o agente: o LogRelay não acumula fila e usa cerca de 13% de um núcleo. Nas cinco rodadas, todos os logs chegaram, em ordem.
+
+### Capacidade do LogRelay
+
+Teto medido com um gerador de carga: 100 mil logs em batches mistos (Apache e OpenSSH), 8 conexões em paralelo, 2 rodadas por versão.
+
+| | 1 mensagem por log (antes) | 1 mensagem por serviço (atual) |
+|---|---|---|
+| Throughput do worker | 6.300 a 7.300 logs/s | **69.700 a 77.100 logs/s** |
+| Tempo até o último log | 13,7 a 16,0 s | 1,3 a 1,4 s |
+| CPU da API | ~11,5 s | ~1,2 s |
+
+O ganho veio de publicar menos mensagens. Mais workers ou processos (testados com 4×1 e 4×4, na versão anterior) não aceleraram a entrega e tiraram os logs de ordem.
 
 ### Como foi medido
 
-- Ambiente: os três containers (`minimim-agent-1`, `web` e o RabbitMQ 4.4.1) no mesmo Docker, com o mesmo relógio, rodando Python 3.14 e a API em `fastapi dev`.
-- No agente, um script temporário rodou o `minicli -l` sem alterar o código e registrou a hora de envio e de resposta de cada POST.
-- No RabbitMQ, uma fila temporária ligada ao `ex_apache` recebeu uma cópia de cada mensagem, e um consumidor registrou a hora de chegada. A fila foi apagada no fim.
-- Os tempos foram cruzados pelo `TimeStamp_API`, que é o mesmo para todos os logs de um batch.
-- Para repetir a medição, zere o ponteiro de leitura do agente com `minicli -c` antes do `minicli -l`.
+Os três containers no mesmo Docker (Python 3.14, RabbitMQ 4.4.1), API em `fastapi run` com um processo e um worker, MiniMim usando `requests.Session`. Um script cronometrou os POSTs no agente, e um consumidor temporário ligado aos exchanges registrou a chegada de cada log.
 
 ## Segurança
 
-### Autenticação das requisições
+A API fala **HTTP puro**. Para uso fora de uma rede confiável, coloque um proxy com HTTPS na frente.
 
-O `POST /` exige dois headers:
+O HMAC garante que o corpo e o `TimeStamp` vieram de quem conhece a chave e não foram alterados. Ele **não** garante:
 
-- `TimeStamp`: data e hora do envio em ISO 8601 **com fuso horário** (ex.: `datetime.now(timezone.utc).isoformat()`)
-- `Signature`: HMAC-SHA256, em hexadecimal, calculado com a `SECRET_KEY` sobre `corpo_bruto + TimeStamp` (ambos em UTF-8)
+- **Confidencialidade:** o conteúdo é legível na rede sem TLS.
+- **Identidade do cliente:** todos usam a mesma chave.
+- **Proteção contra replay:** uma requisição capturada pode ser reenviada dentro da janela de 5 minutos.
+- **Integridade do resto da requisição:** método, caminho e demais headers não são assinados.
 
-A requisição é recusada com `401` se algum header faltar, se o `TimeStamp` for inválido ou não tiver fuso horário, se ele estiver a 5 minutos ou mais do relógio do servidor (para trás ou para frente), ou se a assinatura não bater. Veja `teste.py` para um exemplo de cliente.
-
-### TLS
-
-A API fala **HTTP puro**, sem TLS. Criptografar o tráfego é responsabilidade de quem faz o deploy: coloque a API atrás de um proxy reverso com HTTPS (nginx, Caddy, Traefik etc.) ou rode o uvicorn com `--ssl-keyfile` e `--ssl-certfile`. Sem TLS, qualquer um na rede consegue ler os logs enviados.
-
-### Limites do HMAC
-
-O HMAC garante que a requisição veio de alguém que conhece a `SECRET_KEY` e que o corpo e o `TimeStamp` não foram alterados. Ele **não** garante:
-
-- **Confidencialidade:** o corpo continua legível na rede. Para isso, use TLS.
-- **Identificação de cada cliente:** todos os clientes usam a mesma chave. Não dá para saber qual deles enviou a requisição, nem revogar o acesso de um só. Se a chave vazar, ela precisa ser trocada em todos.
-- **Proteção contra replay:** uma requisição capturada pode ser reenviada até a janela de 5 minutos expirar (ver TODO).
-- **Proteção do resto da requisição:** só o corpo e o `TimeStamp` entram na assinatura. Método, caminho e os demais headers não são assinados.
-
-Os relógios do cliente e do servidor também precisam estar sincronizados (NTP). Uma diferença de 5 minutos ou mais faz todas as requisições serem recusadas.
+Os relógios do cliente e do servidor precisam estar sincronizados (NTP).
 
 ## TODO
 - [ ] Bloquear replay dentro da janela de 5 minutos (guardar as assinaturas já usadas até expirarem e recusar as repetidas)
@@ -148,5 +159,7 @@ Os relógios do cliente e do servidor também precisam estar sincronizados (NTP)
 - [ ] Remover a instância desnecessária `params = RabbitmqParams()` (usar os atributos da classe ou montar a URL uma vez)
 - [x] Trocar o `pika` bloqueante por `aio-pika` (ou rodar o envio em thread) para não travar o event loop
 - [x] Publicar no RabbitMQ por um worker com fila FIFO, publicando o batch inteiro de uma vez
+- [x] Publicar uma mensagem por serviço em cada batch (lista JSON) em vez de uma mensagem por log
+- [ ] Ajustar os consumidores das filas `apache` e `openssh` para ler uma lista de logs por mensagem
 - [ ] Limitar o tamanho da fila em memória (`asyncio.Queue(maxsize=...)`) e responder `503` quando encher; hoje ela cresce sem limite se o RabbitMQ cair, e os batches enfileirados se perdem se a API reiniciar
-- [ ] Documentar no README a configuração do RabbitMQ: variáveis do `.env`, exchanges/bindings esperados e como conectar o container `web` à rede do RabbitMQ
+- [x] Documentar no README a configuração do RabbitMQ: variáveis do `.env`, exchanges/bindings esperados e como conectar o container `web` à rede do RabbitMQ

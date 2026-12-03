@@ -4,6 +4,8 @@ from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from pydantic import BaseModel
 from dotenv import load_dotenv
+from collections import defaultdict
+import time
 import asyncio
 import os
 import hashlib
@@ -22,20 +24,25 @@ if not os.getenv("SECRET_KEY"):
 secret_key = os.getenv("SECRET_KEY")
 api_assinatura_header = APIKeyHeader(name="Signature", auto_error=False)
 time_stamp_received = APIKeyHeader(name="TimeStamp", auto_error=False)
-
 # Fila FIFO em memória: o endpoint enfileira, o worker consome o mais antigo primeiro
 fila: asyncio.Queue[list[dict]] = asyncio.Queue()
 INTERVALO_RETRY = 5  # segundos entre tentativas quando o RabbitMQ falha
+NUM_WORKERS = 1
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    tarefa_worker = asyncio.create_task(worker())
-    yield
-    tarefa_worker.cancel()
+    tarefa_worker = [asyncio.create_task(worker()) for each in range(NUM_WORKERS)]
     try:
-        await tarefa_worker
-    except asyncio.CancelledError:
-        pass
+        yield
+    finally:
+        for task in tarefa_worker:
+            print(type(task), task)
+            task.cancel()
+
+        await asyncio.gather(
+            *tarefa_worker,
+            return_exceptions=True
+        )
 
 app = FastAPI(lifespan=lifespan)
 
@@ -107,6 +114,7 @@ async def recebe_log(log: log_recebido, ib: str = Depends(integridade_batch)):
             "nome_pattern": log.batch[post_batch][2]
         }
         resultado.append(padronizado)
+    print(resultado[len(resultado)-1])
     fila.put_nowait(resultado)  # o batch inteiro vira um item da fila
     return resultado
 
@@ -147,12 +155,16 @@ async def worker():
 async def envia_lote(channel: aio_pika.abc.AbstractChannel,
                      exchanges: dict[str, aio_pika.abc.AbstractExchange],
                      lote: list[dict]):
-    publicacoes = []
+    # Agrupa o batch por serviço: uma mensagem (lista JSON) por serviço, na ordem em que os logs vieram
+    por_servico: dict[str, list[dict]] = defaultdict(list)
     for payload in lote:
-        servico = payload["servico"].lower()
+        por_servico[payload["servico"].lower()].append(payload)
+
+    publicacoes = []
+    for servico, logs in por_servico.items():
         if servico not in exchanges:
             exchanges[servico] = await channel.get_exchange(f"ex_{servico}")
-        message = aio_pika.Message(body=json.dumps(payload).encode("utf-8"), content_type="application/json")
+        message = aio_pika.Message(body=json.dumps(logs).encode("utf-8"), content_type="application/json")
         publicacoes.append(exchanges[servico].publish(message, routing_key=f"{servico}_key"))
     await asyncio.gather(*publicacoes)
 
