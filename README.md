@@ -76,6 +76,68 @@ Headers obrigatórios:
 
 A API responde `401` se a autenticação falhar (inclusive `TimeStamp` a 5 minutos ou mais do relógio do servidor) e `400` se algum item não tiver os 3 campos. Veja [teste.py](teste.py) para um cliente de exemplo.
 
+## Enviando logs sem o MiniMim
+
+Qualquer agente que fale HTTP pode enviar logs. A cada batch:
+
+1. **Monte o corpo** em JSON. As chaves do `batch` são livres (ex.: `"0"`, `"1"`), e cada valor é uma lista com exatamente 3 textos, nesta ordem: linha original, serviço e nome da regra.
+2. **Gere o `TimeStamp`** do momento do envio, com fuso horário (ex.: `2026-12-03T14:15:02.120391+00:00`).
+3. **Assine** com HMAC-SHA256 os bytes do corpo seguidos dos bytes do `TimeStamp`, usando a `SECRET_KEY`.
+4. **Envie** um `POST /` com os headers `Content-Type: application/json`, `TimeStamp` e `Signature`.
+
+A assinatura vale para os **bytes exatos** enviados. Serialize o JSON uma única vez, assine esse resultado e envie o mesmo: se a biblioteca HTTP serializar de novo, um espaço diferente já causa `401`.
+
+### Exemplo em Python
+
+```python
+import hashlib
+import hmac
+import json
+from datetime import datetime, timezone
+
+import requests
+
+URL = "http://localhost:8000"
+SECRET_KEY = "a-mesma-chave-do-.env-do-LogRelay"
+
+sessao = requests.Session()  # reaproveita a conexão entre os batches
+
+
+def enviar(logs):
+    """logs: lista de tuplas (linha, servico, nome_da_regra)"""
+    corpo = json.dumps({"batch": {str(i): list(log) for i, log in enumerate(logs)}}).encode("utf-8")
+    timestamp = datetime.now(timezone.utc).isoformat()
+    assinatura = hmac.new(SECRET_KEY.encode("utf-8"), corpo + timestamp.encode("utf-8"), hashlib.sha256).hexdigest()
+    resposta = sessao.post(
+        URL,
+        data=corpo,
+        headers={"Content-Type": "application/json", "TimeStamp": timestamp, "Signature": assinatura},
+        timeout=5,
+    )
+    resposta.raise_for_status()
+    return resposta.json()
+
+
+enviar([("[Sun Dec 04 06:43:34 2005] [notice] workerEnv.init() ok", "Apache", "exemplo")])
+```
+
+### Respostas
+
+| Status | Significado | O que o agente deve fazer |
+|---|---|---|
+| `200` | Batch enfileirado. O corpo devolve a lista de logs padronizados | Seguir para o próximo |
+| `400` | Algum item não tem os 3 campos | Corrigir o batch; reenviar igual não adianta |
+| `401` | `TimeStamp` ou `Signature` ausente, inválido ou vencido | Conferir a chave e o relógio |
+| `422` | Corpo fora do formato esperado | Corrigir o JSON |
+| Erro de conexão, timeout ou `5xx` | A entrega não foi confirmada | Guardar o batch e reenviar depois, com `TimeStamp` e `Signature` novos |
+
+### Boas práticas
+
+- **Serviço:** só envie serviços que tenham o exchange `ex_<servico>` no RabbitMQ. A API aceita um serviço desconhecido com `200`, mas a publicação falha repetidamente e trava os batches seguintes.
+- **Tamanho:** o MiniMim usa batches de até 100 logs. Enviar um log por requisição funciona, mas desperdiça desempenho.
+- **Ordem:** para os batches chegarem em ordem, envie um de cada vez.
+- **Duplicatas:** um reenvio pode duplicar logs. Se isso importar, inclua na linha um identificador que o consumidor consiga comparar.
+
 ## Mensagens no RabbitMQ
 
 O worker publica **uma mensagem por serviço em cada batch**: uma lista JSON com os logs daquele serviço, na ordem de chegada. Um batch com 60 logs Apache e 40 OpenSSH vira duas mensagens.
@@ -98,9 +160,9 @@ Se o envio falhar, o worker tenta o batch inteiro de novo a cada 5 s, então o c
 
 | Medida | Resultado |
 |---|---|
-| Tempo total, do início do `minicli -l` ao último log no RabbitMQ | **3,03 s** (faixa: 2,70 a 3,48 s) |
-| Throughput do agente | ~7.700 logs/s |
-| Throughput do worker | ~8.200 logs/s |
+| Throughput do agente | **~7.700 logs/s** |
+| Throughput do worker | **~8.200 logs/s** |
+| Tempo total, do início do `minicli -l` ao último log no RabbitMQ | 3,03 s (faixa: 2,70 a 3,48 s) |
 | Ida e volta do POST | mediana 1,8 ms, p95 3,0 ms |
 | Batch do envio pelo agente até o RabbitMQ | mediana 2,8 ms, máx 8,6 ms |
 
