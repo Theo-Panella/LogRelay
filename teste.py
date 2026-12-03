@@ -18,7 +18,7 @@ payload = {
         "3": ["[Sun Dec 04 06:45:50 2005] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties", "Apache", "teste-2"], 
         "4": ["[Sun Dec 04 06:45:50 2005] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties", "Apache", "teste-2"], 
         "5": ["[Sun Dec 04 06:46:30 2005] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties", "Apache", "teste-2"], 
-        "6": ["[Sun Dec 04 06:46:30 adadad] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties", "Apache", "teste-2"]
+        "6": ["[Sun Dec 04 06:46:30 2005] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties", "Apache", "teste-2"]
     }
 }
 time_stamp = datetime.now(timezone.utc).isoformat()

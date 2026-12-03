@@ -5,7 +5,6 @@ from contextlib import asynccontextmanager
 from pydantic import BaseModel
 from dotenv import load_dotenv
 from collections import defaultdict
-import time
 import asyncio
 import os
 import hashlib
@@ -31,12 +30,11 @@ NUM_WORKERS = 1
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    tarefa_worker = [asyncio.create_task(worker()) for each in range(NUM_WORKERS)]
+    tarefa_worker = [asyncio.create_task(worker()) for _ in range(NUM_WORKERS)]
     try:
         yield
     finally:
         for task in tarefa_worker:
-            print(type(task), task)
             task.cancel()
 
         await asyncio.gather(
@@ -114,7 +112,6 @@ async def recebe_log(log: log_recebido, ib: str = Depends(integridade_batch)):
             "nome_pattern": log.batch[post_batch][2]
         }
         resultado.append(padronizado)
-    print(resultado[len(resultado)-1])
     fila.put_nowait(resultado)  # o batch inteiro vira um item da fila
     return resultado
 
