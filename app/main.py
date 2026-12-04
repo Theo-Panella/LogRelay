@@ -14,7 +14,7 @@ import aio_pika
 
 load_dotenv() 
 
-if not os.getenv("SECRET_KEY"):
+if not all([os.getenv("SECRET_KEY"),os.getenv("RABBITMQ_SERVER"),os.getenv("RABBITMQ_USER"),os.getenv("RABBITMQ_PASSWORD"),os.getenv("RABBITMQ_PORT")]):
     print("=="*10)
     print("Impossivel subir a API, verifique a secret key no .env e tente novamente")
     print("=="*10)
@@ -54,10 +54,10 @@ class log_padronizado(BaseModel):
     nome_pattern: str
 
 class RabbitmqParams():
-    localhost = os.getenv("SERVER")
-    user      = os.getenv("RABBIT-USER")
-    passwd    = os.getenv("PASSWORD")
-    port      = os.getenv("SERVER-PORT")
+    localhost = os.getenv("RABBITMQ_SERVER")
+    user      = os.getenv("RABBITMQ_USER")
+    passwd    = os.getenv("RABBITMQ_PASSWORD")
+    port      = os.getenv("RABBITMQ_PORT")
 
 """
 TimeStamp:    [Mon Dec 05 05:50:50 2032] 
