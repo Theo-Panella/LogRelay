@@ -13,9 +13,8 @@ Recebe logs em lote, autentica e entrega no RabbitMQ.
 
 <sub>Pico em teste de carga (faixa de 118 a 186 mil logs/s, batches de 1.000). <a href="#desempenho">Como foi medido</a></sub>
 
-![Python](https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
-![RabbitMQ](https://img.shields.io/badge/RabbitMQ-FF6600?logo=rabbitmq&logoColor=white)
+[![último commit](https://img.shields.io/github/last-commit/Theo-Panella/LogRelay/dev?label=%C3%BAltimo%20commit)](https://github.com/Theo-Panella/LogRelay/commits/dev)
+[![linguagem](https://img.shields.io/github/languages/top/Theo-Panella/LogRelay)](https://github.com/Theo-Panella/LogRelay)
 
 [Como rodar](#como-rodar) · [API](#api) · [Desempenho](#desempenho) · [Segurança](#segurança)
 
