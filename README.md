@@ -1,14 +1,55 @@
-# LogRelay
+<div align="center">
 
-API que recebe logs em lote, autentica por HMAC, padroniza e publica no RabbitMQ.
+# ⚡ LogRelay
 
-É o meio de um pipeline de coleta formado por dois projetos de **Theo Panella** e um RabbitMQ:
+**Ingestão de logs rápida e autenticada: recebe em lote, valida por HMAC e entrega no RabbitMQ.**
 
+[![Último commit](https://img.shields.io/github/last-commit/Theo-Panella/LogRelay?label=%C3%BAltimo%20commit&logo=github)](https://github.com/Theo-Panella/LogRelay/commits)
+[![Commits por mês](https://img.shields.io/github/commit-activity/m/Theo-Panella/LogRelay?label=commits)](https://github.com/Theo-Panella/LogRelay/graphs/commit-activity)
+[![Tamanho](https://img.shields.io/github/repo-size/Theo-Panella/LogRelay?label=tamanho)](https://github.com/Theo-Panella/LogRelay)
+
+[![Python 3.14](https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white)](dockerfile)
+[![FastAPI 0.163.1](https://img.shields.io/badge/FastAPI-0.163.1-009688?logo=fastapi&logoColor=white)](requirements.txt)
+[![RabbitMQ 4.4.1](https://img.shields.io/badge/RabbitMQ-4.4.1-FF6600?logo=rabbitmq&logoColor=white)](#como-foi-medido)
+[![Docker](https://img.shields.io/badge/Docker-compose-2496ED?logo=docker&logoColor=white)](docker-compose.yaml)
+[![HMAC-SHA256](https://img.shields.io/badge/auth-HMAC--SHA256-6f42c1)](#segurança)
+
+## Mais de 110 mil logs/s no worker
+
+| 📈 Pico medido | ⏱️ Ponta a ponta | 🪶 Recursos |
+|:---:|:---:|:---:|
+| **185.800 logs/s** | **23.452 logs em 0,76 s** | **1 processo, 1 worker** |
+| teto de 117.800 a 185.800 | do agente ao RabbitMQ | sem cluster, sem ajuste fino |
+
+<sub>Teto medido com gerador de carga e batches de 1.000 logs. O tempo ponta a ponta é da carga real com o MiniMim. <a href="#desempenho">Ver as medições</a>.</sub>
+
+[Como rodar](#como-rodar) · [API](#api) · [Enviar logs](#enviando-logs-sem-o-minimim) · [Desempenho](#desempenho) · [Segurança](#segurança) · [TODO](#todo)
+
+</div>
+
+---
+
+## Por que usar
+
+- **Resposta imediata:** a API enfileira o batch e responde; a publicação acontece em segundo plano.
+- **Publicação enxuta:** uma mensagem por serviço em cada batch, em vez de uma por log.
+- **Roteamento automático:** cada serviço vai para o seu exchange, mesmo em batches misturados.
+- **Autenticação por HMAC:** corpo e horário assinados, com janela de 5 minutos.
+- **Reenvio automático:** se o envio ao RabbitMQ falhar, o batch é tentado de novo.
+- **Aberto a qualquer agente:** basta falar HTTP. Há um [exemplo em Python](#exemplo-em-python).
+
+## Arquitetura
+
+```mermaid
+flowchart LR
+    A["🐭 MiniMim<br/>ou seu agente"] -- "POST batch + HMAC" --> B["⚡ LogRelay"]
+    B -- "fila em memória" --> C["worker"]
+    C -- AMQP --> D{{"RabbitMQ"}}
+    D --> E["fila apache"]
+    D --> F["fila openssh"]
 ```
-MiniMim (agente) ──POST batch + HMAC──▶ LogRelay ──fila em memória──▶ worker ──AMQP──▶ ex_<servico> ──▶ fila <servico>
-```
 
-O [MiniMim](https://github.com/Theo-Panella/MiniMim) lê os arquivos de log, filtra por regex e envia batches de até 100 linhas. O LogRelay valida o batch, enfileira e responde na hora; a publicação no RabbitMQ acontece em segundo plano.
+LogRelay faz parte de um pipeline de coleta de logs de **Theo Panella**. O [MiniMim](https://github.com/Theo-Panella/MiniMim) lê os arquivos, filtra por regex e envia batches de até 1.000 linhas.
 
 ## Como rodar
 
@@ -134,7 +175,7 @@ enviar([("[Sun Dec 04 06:43:34 2005] [notice] workerEnv.init() ok", "Apache", "e
 ### Boas práticas
 
 - **Serviço:** só envie serviços que tenham o exchange `ex_<servico>` no RabbitMQ. A API aceita um serviço desconhecido com `200`, mas a publicação falha repetidamente e trava os batches seguintes.
-- **Tamanho:** o MiniMim usa batches de até 100 logs. Enviar um log por requisição funciona, mas desperdiça desempenho.
+- **Tamanho:** o MiniMim usa batches de até 1.000 logs. Enviar um log por requisição funciona, mas desperdiça desempenho. Batches maiores rendem mais, mas um reenvio duplica mais logs de uma vez.
 - **Ordem:** para os batches chegarem em ordem, envie um de cada vez.
 - **Duplicatas:** um reenvio pode duplicar logs. Se isso importar, inclua na linha um identificador que o consumidor consiga comparar.
 
@@ -156,29 +197,32 @@ Se o envio falhar, o worker tenta o batch inteiro de novo a cada 5 s, então o c
 
 ### Carga real com o MiniMim
 
-23.452 logs Apache (aceitos de ~78 mil linhas) em 235 batches. Rodada mediana de cinco:
+23.452 logs Apache (aceitos de ~78 mil linhas), em batches de 1.000 (24 batches). Rodada mediana de cinco, comparada com a medição anterior, em batches de 100:
 
-| Medida | Resultado |
-|---|---|
-| Throughput do agente | **~7.700 logs/s** |
-| Throughput do worker | **~8.200 logs/s** |
-| Tempo total, do início do `minicli -l` ao último log no RabbitMQ | 3,03 s (faixa: 2,70 a 3,48 s) |
-| Ida e volta do POST | mediana 1,8 ms, p95 3,0 ms |
-| Batch do envio pelo agente até o RabbitMQ | mediana 2,8 ms, máx 8,6 ms |
-
-O gargalo é o agente: o LogRelay não acumula fila e usa cerca de 13% de um núcleo. Nas cinco rodadas, todos os logs chegaram, em ordem.
-
-### Capacidade do LogRelay
-
-Teto medido com um gerador de carga: 100 mil logs em batches mistos (Apache e OpenSSH), 8 conexões em paralelo, 2 rodadas por versão.
-
-| | 1 mensagem por log (antes) | 1 mensagem por serviço (atual) |
+| Medida | Batches de 100 | Batches de 1.000 (atual) |
 |---|---|---|
-| Throughput do worker | 6.300 a 7.300 logs/s | **69.700 a 77.100 logs/s** |
-| Tempo até o último log | 13,7 a 16,0 s | 1,3 a 1,4 s |
-| CPU da API | ~11,5 s | ~1,2 s |
+| Throughput do agente | ~7.700 logs/s | **~30.300 logs/s** |
+| Throughput do worker | ~8.200 logs/s | **~38.200 logs/s** |
+| Tempo total, do início do `minicli -l` ao último log no RabbitMQ | 3,03 s (2,70 a 3,48 s) | **0,76 s** (0,72 a 0,99 s) |
+| Ida e volta do POST (mediana) | 1,8 ms | 5,0 ms |
+| Batch do envio pelo agente até o RabbitMQ (mediana) | 2,8 ms | 7,6 ms |
+| Pior batch nas cinco rodadas | 84 ms | 340 ms |
 
-O ganho veio de publicar menos mensagens. Mais workers ou processos (testados com 4×1 e 4×4, na versão anterior) não aceleraram a entrega e tiraram os logs de ordem.
+O tempo total continua sendo o tempo do agente: o LogRelay não acumula fila, e o último log chega ao RabbitMQ antes de o `minicli -l` terminar. Nas cinco rodadas, todos os logs chegaram, em ordem. Como cada rodada dura menos de 1 s, a variação pesa no resultado.
+
+### Teto do LogRelay
+
+Medido sem o MiniMim, com um gerador de carga: 300 mil logs em batches mistos (60% Apache, 40% OpenSSH), 8 conexões em paralelo, 3 rodadas por tamanho.
+
+| | Batches de 100 | Batches de 1.000 |
+|---|---|---|
+| Throughput do worker | 37.600 a 79.700 logs/s | **117.800 a 185.800 logs/s** |
+| Tempo até o último log no RabbitMQ | 3,8 a 8,0 s | 1,7 a 2,8 s |
+| CPU do processo da API | 3,3 a 7,3 s | 1,5 a 2,7 s |
+
+A variação entre rodadas é grande, e o consumidor que mede a chegada roda no mesmo container da API, disputando CPU. Mesmo a pior rodada com batches de 1.000 ficou cerca de 4 vezes acima do ritmo do MiniMim.
+
+O ganho vem de fazer menos requisições e publicar menos mensagens. Em um teste anterior (100 mil logs em batches de 100), passar de uma mensagem por log para uma por serviço levou o worker de ~6–7 mil para ~70–77 mil logs/s. Mais workers ou processos (testados com 4×1 e 4×4, na versão de uma mensagem por log) não aceleraram a entrega e tiraram os logs de ordem.
 
 ### Como foi medido
 
