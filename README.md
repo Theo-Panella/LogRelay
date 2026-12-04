@@ -2,54 +2,31 @@
 
 # ⚡ LogRelay
 
-**Ingestão de logs rápida e autenticada: recebe em lote, valida por HMAC e entrega no RabbitMQ.**
+Recebe logs em lote, autentica e entrega no RabbitMQ.
 
-[![Último commit](https://img.shields.io/github/last-commit/Theo-Panella/LogRelay?label=%C3%BAltimo%20commit&logo=github)](https://github.com/Theo-Panella/LogRelay/commits)
-[![Commits por mês](https://img.shields.io/github/commit-activity/m/Theo-Panella/LogRelay?label=commits)](https://github.com/Theo-Panella/LogRelay/graphs/commit-activity)
-[![Tamanho](https://img.shields.io/github/repo-size/Theo-Panella/LogRelay?label=tamanho)](https://github.com/Theo-Panella/LogRelay)
+# 185 mil logs/s
 
-[![Python 3.14](https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white)](dockerfile)
-[![FastAPI 0.163.1](https://img.shields.io/badge/FastAPI-0.163.1-009688?logo=fastapi&logoColor=white)](requirements.txt)
-[![RabbitMQ 4.4.1](https://img.shields.io/badge/RabbitMQ-4.4.1-FF6600?logo=rabbitmq&logoColor=white)](#como-foi-medido)
-[![Docker](https://img.shields.io/badge/Docker-compose-2496ED?logo=docker&logoColor=white)](docker-compose.yaml)
-[![HMAC-SHA256](https://img.shields.io/badge/auth-HMAC--SHA256-6f42c1)](#segurança)
+**com um único processo e um único worker**
 
-## Mais de 110 mil logs/s no worker
+| 23 mil logs em 0,76 s | 0 logs perdidos nos testes |
+|:---:|:---:|
 
-| 📈 Pico medido | ⏱️ Ponta a ponta | 🪶 Recursos |
-|:---:|:---:|:---:|
-| **185.800 logs/s** | **23.452 logs em 0,76 s** | **1 processo, 1 worker** |
-| teto de 117.800 a 185.800 | do agente ao RabbitMQ | sem cluster, sem ajuste fino |
+<sub>Pico em teste de carga (faixa de 118 a 186 mil logs/s, batches de 1.000). <a href="#desempenho">Como foi medido</a></sub>
 
-<sub>Teto medido com gerador de carga e batches de 1.000 logs. O tempo ponta a ponta é da carga real com o MiniMim. <a href="#desempenho">Ver as medições</a>.</sub>
+![Python](https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
+![RabbitMQ](https://img.shields.io/badge/RabbitMQ-FF6600?logo=rabbitmq&logoColor=white)
 
-[Como rodar](#como-rodar) · [API](#api) · [Enviar logs](#enviando-logs-sem-o-minimim) · [Desempenho](#desempenho) · [Segurança](#segurança) · [TODO](#todo)
+[Como rodar](#como-rodar) · [API](#api) · [Desempenho](#desempenho) · [Segurança](#segurança)
 
 </div>
 
----
-
-## Por que usar
-
-- **Resposta imediata:** a API enfileira o batch e responde; a publicação acontece em segundo plano.
-- **Publicação enxuta:** uma mensagem por serviço em cada batch, em vez de uma por log.
-- **Roteamento automático:** cada serviço vai para o seu exchange, mesmo em batches misturados.
-- **Autenticação por HMAC:** corpo e horário assinados, com janela de 5 minutos.
-- **Reenvio automático:** se o envio ao RabbitMQ falhar, o batch é tentado de novo.
-- **Aberto a qualquer agente:** basta falar HTTP. Há um [exemplo em Python](#exemplo-em-python).
-
-## Arquitetura
-
 ```mermaid
 flowchart LR
-    A["🐭 MiniMim<br/>ou seu agente"] -- "POST batch + HMAC" --> B["⚡ LogRelay"]
-    B -- "fila em memória" --> C["worker"]
-    C -- AMQP --> D{{"RabbitMQ"}}
-    D --> E["fila apache"]
-    D --> F["fila openssh"]
+    A["Seu agente"] -- "batch + HMAC" --> B["LogRelay"] -- AMQP --> C["RabbitMQ"]
 ```
 
-LogRelay faz parte de um pipeline de coleta de logs de **Theo Panella**. O [MiniMim](https://github.com/Theo-Panella/MiniMim) lê os arquivos, filtra por regex e envia batches de até 1.000 linhas.
+O agente pode ser o [MiniMim](https://github.com/Theo-Panella/MiniMim), que envia batches de até 1.000 linhas, ou [qualquer cliente HTTP](#enviando-logs-sem-o-minimim). A API responde na hora e publica em segundo plano, uma mensagem por serviço.
 
 ## Como rodar
 
