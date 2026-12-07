@@ -1,14 +1,31 @@
-# LogRelay
+<div align="center">
 
-API que recebe logs em lote, autentica por HMAC, padroniza e publica no RabbitMQ.
+# ⚡ LogRelay
 
-É o meio de um pipeline de coleta formado por dois projetos de **Theo Panella** e um RabbitMQ:
+Recebe logs em lote, autentica e entrega no RabbitMQ.
 
+# 100 mil logs/s
+
+**sustentados, com um único processo e um único worker**
+
+| 30 milhões de logs em 5 minutos | 0 logs perdidos |
+|:---:|:---:|
+
+<sub>Teste de capacidade sustentada, batches de 1.000. Picos curtos chegam a 186 mil logs/s. <a href="#desempenho">Como foi medido</a></sub>
+
+[![último commit](https://img.shields.io/github/last-commit/Theo-Panella/LogRelay/dev?label=%C3%BAltimo%20commit)](https://github.com/Theo-Panella/LogRelay/commits/dev)
+[![linguagem](https://img.shields.io/github/languages/top/Theo-Panella/LogRelay)](https://github.com/Theo-Panella/LogRelay)
+
+[Como rodar](#como-rodar) · [API](#api) · [Desempenho](#desempenho) · [Segurança](#segurança)
+
+</div>
+
+```mermaid
+flowchart LR
+    A["Seu agente"] -- "batch + HMAC" --> B["LogRelay"] -- AMQP --> C["RabbitMQ"]
 ```
-MiniMim (agente) ──POST batch + HMAC──▶ LogRelay ──fila em memória──▶ worker ──AMQP──▶ ex_<servico> ──▶ fila <servico>
-```
 
-O [MiniMim](https://github.com/Theo-Panella/MiniMim) lê os arquivos de log, filtra por regex e envia batches de até 100 linhas. O LogRelay valida o batch, enfileira e responde na hora; a publicação no RabbitMQ acontece em segundo plano.
+O agente pode ser o [MiniMim](https://github.com/Theo-Panella/MiniMim), que envia batches de até 1.000 linhas, ou [qualquer cliente HTTP](#enviando-logs-sem-o-minimim). A API responde na hora e publica em segundo plano, uma mensagem por serviço.
 
 ## Como rodar
 
@@ -18,11 +35,13 @@ Crie um `.env` na raiz:
 
 ```env
 SECRET_KEY=chave-compartilhada-com-o-agente
-SERVER=host-do-rabbitmq
-SERVER-PORT=5672
-RABBIT-USER=usuario
-PASSWORD=senha
+RABBITMQ_SERVER=host-do-rabbitmq
+RABBITMQ_PORT=5672
+RABBITMQ_USER=usuario
+RABBITMQ_PASSWORD=senha
 ```
+
+A API não sobe se alguma dessas variáveis estiver faltando.
 
 No RabbitMQ, cada serviço precisa de um exchange `ex_<servico>` (direct) ligado à sua fila pela routing key `<servico>_key`, em minúsculas (ex.: `ex_apache`, `apache_key`). O LogRelay não cria os exchanges.
 
@@ -134,7 +153,7 @@ enviar([("[Sun Dec 04 06:43:34 2005] [notice] workerEnv.init() ok", "Apache", "e
 ### Boas práticas
 
 - **Serviço:** só envie serviços que tenham o exchange `ex_<servico>` no RabbitMQ. A API aceita um serviço desconhecido com `200`, mas a publicação falha repetidamente e trava os batches seguintes.
-- **Tamanho:** o MiniMim usa batches de até 100 logs. Enviar um log por requisição funciona, mas desperdiça desempenho.
+- **Tamanho:** o MiniMim usa batches de até 1.000 logs. Enviar um log por requisição funciona, mas desperdiça desempenho. Batches maiores rendem mais, mas um reenvio duplica mais logs de uma vez.
 - **Ordem:** para os batches chegarem em ordem, envie um de cada vez.
 - **Duplicatas:** um reenvio pode duplicar logs. Se isso importar, inclua na linha um identificador que o consumidor consiga comparar.
 
@@ -154,35 +173,53 @@ Se o envio falhar, o worker tenta o batch inteiro de novo a cada 5 s, então o c
 
 ## Desempenho
 
+### Capacidade sustentada
+
+10 geradores em paralelo, com taxa fixa, em batches mistos de 1.000 logs (60% Apache, 40% OpenSSH).
+
+| Medida | 100 mil logs/s por 5 min |
+|---|---|
+| Logs entregues | **30.000.000 de 30.000.000**, sem perda, repetição ou troca de ordem por gerador |
+| Requisições | 30.000 com `200`, nenhum erro |
+| Ida e volta do POST | mediana 3 ms, p99 31 ms |
+| API até o RabbitMQ, por janela de 30 s | mediana 4 a 5 ms, p95 8 a 19 ms, pior caso 537 ms |
+| CPU da API | 47% de um núcleo, em média |
+| Memória | API entre 189 e 209 MiB; RabbitMQ até 453 MiB |
+
+**150 mil logs/s não se sustentam.** A API acompanhou nos primeiros 30 s; depois a fila em memória começou a crescer, a publicação caiu, a espera por batch chegou a ~20 s e a memória da API subiu até 1,46 GB, quando o teste foi interrompido (~62 s). Os batches aceitos até ali foram entregues, mas teriam se perdido se o processo caísse. A causa da queda ainda não foi confirmada.
+
 ### Carga real com o MiniMim
 
-23.452 logs Apache (aceitos de ~78 mil linhas) em 235 batches. Rodada mediana de cinco:
+23.452 logs Apache (aceitos de ~78 mil linhas), em batches de 1.000 (24 batches). Rodada mediana de cinco, comparada com a medição anterior, em batches de 100:
 
-| Medida | Resultado |
-|---|---|
-| Throughput do agente | **~7.700 logs/s** |
-| Throughput do worker | **~8.200 logs/s** |
-| Tempo total, do início do `minicli -l` ao último log no RabbitMQ | 3,03 s (faixa: 2,70 a 3,48 s) |
-| Ida e volta do POST | mediana 1,8 ms, p95 3,0 ms |
-| Batch do envio pelo agente até o RabbitMQ | mediana 2,8 ms, máx 8,6 ms |
-
-O gargalo é o agente: o LogRelay não acumula fila e usa cerca de 13% de um núcleo. Nas cinco rodadas, todos os logs chegaram, em ordem.
-
-### Capacidade do LogRelay
-
-Teto medido com um gerador de carga: 100 mil logs em batches mistos (Apache e OpenSSH), 8 conexões em paralelo, 2 rodadas por versão.
-
-| | 1 mensagem por log (antes) | 1 mensagem por serviço (atual) |
+| Medida | Batches de 100 | Batches de 1.000 (atual) |
 |---|---|---|
-| Throughput do worker | 6.300 a 7.300 logs/s | **69.700 a 77.100 logs/s** |
-| Tempo até o último log | 13,7 a 16,0 s | 1,3 a 1,4 s |
-| CPU da API | ~11,5 s | ~1,2 s |
+| Throughput do agente | ~7.700 logs/s | **~30.300 logs/s** |
+| Throughput do worker | ~8.200 logs/s | **~38.200 logs/s** |
+| Tempo total, do início do `minicli -l` ao último log no RabbitMQ | 3,03 s (2,70 a 3,48 s) | **0,76 s** (0,72 a 0,99 s) |
+| Ida e volta do POST (mediana) | 1,8 ms | 5,0 ms |
+| Batch do envio pelo agente até o RabbitMQ (mediana) | 2,8 ms | 7,6 ms |
+| Pior batch nas cinco rodadas | 84 ms | 340 ms |
 
-O ganho veio de publicar menos mensagens. Mais workers ou processos (testados com 4×1 e 4×4, na versão anterior) não aceleraram a entrega e tiraram os logs de ordem.
+O tempo total continua sendo o tempo do agente: o LogRelay não acumula fila, e o último log chega ao RabbitMQ antes de o `minicli -l` terminar. Nas cinco rodadas, todos os logs chegaram, em ordem. Como cada rodada dura menos de 1 s, a variação pesa no resultado.
+
+### Pico em rajadas curtas
+
+Medido sem o MiniMim, com um gerador de carga: 300 mil logs em batches mistos (60% Apache, 40% OpenSSH), 8 conexões em paralelo, 3 rodadas por tamanho.
+
+| | Batches de 100 | Batches de 1.000 |
+|---|---|---|
+| Throughput do worker | 37.600 a 79.700 logs/s | **117.800 a 185.800 logs/s** |
+| Tempo até o último log no RabbitMQ | 3,8 a 8,0 s | 1,7 a 2,8 s |
+| CPU do processo da API | 3,3 a 7,3 s | 1,5 a 2,7 s |
+
+A variação entre rodadas é grande, e o consumidor que mede a chegada roda no mesmo container da API, disputando CPU. Mesmo a pior rodada com batches de 1.000 ficou cerca de 4 vezes acima do ritmo do MiniMim.
+
+O ganho vem de fazer menos requisições e publicar menos mensagens. Em um teste anterior (100 mil logs em batches de 100), passar de uma mensagem por log para uma por serviço levou o worker de ~6–7 mil para ~70–77 mil logs/s. Mais workers ou processos (testados com 4×1 e 4×4, na versão de uma mensagem por log) não aceleraram a entrega e tiraram os logs de ordem.
 
 ### Como foi medido
 
-Os três containers no mesmo Docker (Python 3.14, RabbitMQ 4.4.1), API em `fastapi run` com um processo e um worker, MiniMim usando `requests.Session`. Um script cronometrou os POSTs no agente, e um consumidor temporário ligado aos exchanges registrou a chegada de cada log.
+Os três containers no mesmo Docker (Python 3.14, RabbitMQ 4.4.1), API em `fastapi run` com um processo e um worker, MiniMim usando `requests.Session`. Um script cronometrou os POSTs no agente, e um consumidor temporário ligado aos exchanges registrou a chegada de cada log. No teste sustentado, o consumidor rodou em um container separado e as filas `apache` e `openssh` foram esvaziadas a cada 2 s; sem consumo, a memória do RabbitMQ cresceria.
 
 ## Segurança
 
@@ -214,8 +251,8 @@ Os relógios do cliente e do servidor precisam estar sincronizados (NTP).
 - [x] Fechar a conexão com o RabbitMQ depois de publicar
 - [x] Publicar um log por mensagem (antes a lista acumulada era reenviada a cada iteração)
 - [x] Usar a mesma capitalização na exchange e na routing key (`ex_apache` / `apache`)
-- [ ] Renomear as variáveis do RabbitMQ no `.env` com prefixo (`RABBITMQ_HOST`, `RABBITMQ_PORT`, `RABBITMQ_USER`, `RABBITMQ_PASSWORD`); `USER` conflita com a variável do sistema e `SERVER-PORT` tem hífen
-- [ ] Falhar na inicialização se alguma variável do RabbitMQ não estiver definida (igual à `SECRET_KEY`)
+- [x] Renomear as variáveis do RabbitMQ no `.env` com prefixo (`RABBITMQ_SERVER`, `RABBITMQ_PORT`, `RABBITMQ_USER`, `RABBITMQ_PASSWORD`); `USER` conflita com a variável do sistema e `SERVER-PORT` tem hífen
+- [x] Falhar na inicialização se alguma variável do RabbitMQ não estiver definida (igual à `SECRET_KEY`)
 - [ ] Validar o `servico` contra uma lista de serviços permitidos na `integridade_batch`, para recusar o batch inteiro com `400` antes de publicar qualquer coisa
 - [x] Abrir uma única conexão com o RabbitMQ (o worker mantém uma conexão e um canal reaproveitados)
 - [ ] Remover a instância desnecessária `params = RabbitmqParams()` (usar os atributos da classe ou montar a URL uma vez)
@@ -223,5 +260,5 @@ Os relógios do cliente e do servidor precisam estar sincronizados (NTP).
 - [x] Publicar no RabbitMQ por um worker com fila FIFO, publicando o batch inteiro de uma vez
 - [x] Publicar uma mensagem por serviço em cada batch (lista JSON) em vez de uma mensagem por log
 - [ ] Ajustar os consumidores das filas `apache` e `openssh` para ler uma lista de logs por mensagem
-- [ ] Limitar o tamanho da fila em memória (`asyncio.Queue(maxsize=...)`) e responder `503` quando encher; hoje ela cresce sem limite se o RabbitMQ cair, e os batches enfileirados se perdem se a API reiniciar
+- [ ] Limitar o tamanho da fila em memória (`asyncio.Queue(maxsize=...)`) e responder `503` quando encher; hoje ela cresce sem limite se o RabbitMQ cair ou se a entrada superar a saída, e os batches enfileirados se perdem se a API reiniciar
 - [x] Documentar no README a configuração do RabbitMQ: variáveis do `.env`, exchanges/bindings esperados e como conectar o container `web` à rede do RabbitMQ
