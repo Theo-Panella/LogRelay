@@ -1,0 +1,32 @@
+name: Pytest vertification
+
+on: 
+  push: 
+
+jobs:
+  Pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: code vertification
+        uses: actions/checkout@v4
+
+      - name: Set Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip" 
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run tests
+        env:
+          SECRET_KEY: chave-de-teste
+          RABBITMQ_SERVER: localhost
+          RABBITMQ_USER: guest
+          RABBITMQ_PASSWORD: guest
+          RABBITMQ_PORT: "5672"
+        
+        run: pytest

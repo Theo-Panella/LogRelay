@@ -81,10 +81,11 @@ async def verify_auth(request: Request, assinatura_header: str = Security(api_as
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Assinatura HMAC vazia",
         )
+    
     corpo_bruto = await request.body()
     assinatura_esperada = hmac.new(secret_key.encode("utf-8"), (corpo_bruto + time_stamp.encode("utf8")), hashlib.sha256).hexdigest()
 
-    if not hmac.compare_digest(assinatura_esperada,assinatura_header):
+    if not hmac.compare_digest(assinatura_esperada.encode(),assinatura_header.encode()):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, 
             detail="Assinatura HMAC inválida"
