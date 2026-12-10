@@ -2,6 +2,9 @@ name: Pytest vertification
 
 on: 
   push: 
+      paths-ignore:
+      - '**/*.md'
+      - '.gitignore'  
 
 jobs:
   Pytest:

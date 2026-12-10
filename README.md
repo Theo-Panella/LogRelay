@@ -14,6 +14,7 @@ Recebe logs em lote, autentica e entrega no RabbitMQ.
 <sub>Teste de capacidade sustentada, batches de 1.000. Picos curtos chegam a 186 mil logs/s. <a href="#desempenho">Como foi medido</a></sub>
 
 [![último commit](https://img.shields.io/github/last-commit/Theo-Panella/LogRelay/dev?label=%C3%BAltimo%20commit)](https://github.com/Theo-Panella/LogRelay/commits/dev)
+[![testes](https://img.shields.io/github/actions/workflow/status/Theo-Panella/LogRelay/pytest.yaml?branch=dev&label=testes)](https://github.com/Theo-Panella/LogRelay/actions)
 [![linguagem](https://img.shields.io/github/languages/top/Theo-Panella/LogRelay)](https://github.com/Theo-Panella/LogRelay)
 
 [Como rodar](#como-rodar) · [API](#api) · [Desempenho](#desempenho) · [Segurança](#segurança)
