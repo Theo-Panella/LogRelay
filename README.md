@@ -23,7 +23,7 @@ Recebe logs em lote, autentica e entrega no RabbitMQ.
 
 ```mermaid
 flowchart LR
-    A["Seu agente"] -- "batch + HMAC" --> B["LogRelay"] -- AMQP --> C["RabbitMQ"]
+    A["Seu agente"] -- "batch + JWT + HMAC" --> B["LogRelay"] -- AMQP --> C["RabbitMQ"]
 ```
 
 O agente pode ser o [MiniMim](https://github.com/Theo-Panella/MiniMim), que envia batches de até 1.000 linhas, ou [qualquer cliente HTTP](#enviando-logs-sem-o-minimim). A API responde na hora e publica em segundo plano, uma mensagem por serviço.
@@ -36,13 +36,20 @@ Crie um `.env` na raiz:
 
 ```env
 SECRET_KEY=chave-compartilhada-com-o-agente
+JWT_SECRET=chave-so-do-servidor
 RABBITMQ_SERVER=host-do-rabbitmq
 RABBITMQ_PORT=5672
 RABBITMQ_USER=usuario
 RABBITMQ_PASSWORD=senha
 ```
 
-A API não sobe se alguma dessas variáveis estiver faltando.
+A API não sobe se alguma dessas variáveis estiver faltando. A `JWT_SECRET` assina os tokens e fica **só no servidor**: não a compartilhe com os agentes nem reaproveite a `SECRET_KEY`. Gere uma com `python -c "import secrets; print(secrets.token_hex(32))"`.
+
+Opcionais:
+
+- `JWT_EXPIRA_MINUTOS`: validade de cada token (padrão: `60`)
+- `CACHE_TOKEN_SEGUNDOS`: por quanto tempo um token já conferido fica em memória (padrão: `60`; `0` desliga)
+- `DB_PATH`: onde fica o banco SQLite de usuários e tokens (padrão: `logrelay.db` na pasta em que a API roda)
 
 No RabbitMQ, cada serviço precisa de um exchange `ex_<servico>` (direct) ligado à sua fila pela routing key `<servico>_key`, em minúsculas (ex.: `ex_apache`, `apache_key`). O LogRelay não cria os exchanges.
 
@@ -81,6 +88,7 @@ A API fica em `http://localhost:8000`.
 | Rota | O que faz |
 |---|---|
 | `POST /` | Recebe um batch de logs |
+| `POST /token` | Troca usuário e senha por um token JWT |
 | `GET /` | Status da API |
 
 Corpo do `POST`: cada item do batch tem a linha original, o serviço e o nome da regra.
@@ -91,19 +99,49 @@ Corpo do `POST`: cada item do batch tem a linha original, o serviço e o nome da
 
 Headers obrigatórios:
 
+- `Authorization`: `Bearer <token>`, com um token obtido em `POST /token`
 - `TimeStamp`: data e hora do envio em ISO 8601 **com fuso horário**
 - `Signature`: HMAC-SHA256 em hexadecimal, calculado com a `SECRET_KEY` sobre `corpo_bruto + TimeStamp`
 
 A API responde `401` se a autenticação falhar (inclusive `TimeStamp` a 5 minutos ou mais do relógio do servidor) e `400` se algum item não tiver os 3 campos. Veja [teste.py](teste.py) para um cliente de exemplo.
 
+### Usuários e tokens
+
+Crie os usuários pela linha de comando (a senha é pedida no terminal e guardada como hash scrypt):
+
+```bash
+python -m app.usuarios criar theo
+```
+
+O `POST /token` autentica com **HTTP Basic** (usuário e senha) e devolve um JWT:
+
+```bash
+curl -X POST -u theo:senha http://localhost:8000/token
+```
+
+```json
+{"access_token": "eyJhbGciOi...", "token_type": "bearer", "expires_in": 3600}
+```
+
+Responde `401` se o usuário ou a senha estiverem errados. O agente reaproveita o mesmo token em todos os envios até ele vencer, e então pede outro.
+
+O banco guarda o id (`jti`), o dono e a validade de cada token emitido, não o token em si. Um token só é aceito se estiver no banco, e dá para revogar todos os tokens de um usuário:
+
+```bash
+python -m app.usuarios revogar theo
+```
+
+Para não consultar o banco a cada envio, a API guarda em memória os tokens já conferidos. Por isso, depois de uma revogação, o token ainda é aceito por até `CACHE_TOKEN_SEGUNDOS` (60 s por padrão). Para cortar o acesso na hora, reinicie a API ou rode com `CACHE_TOKEN_SEGUNDOS=0`.
+
 ## Enviando logs sem o MiniMim
 
 Qualquer agente que fale HTTP pode enviar logs. A cada batch:
 
+0. **Peça um token** em `POST /token`, uma vez, e guarde-o até vencer.
 1. **Monte o corpo** em JSON. As chaves do `batch` são livres (ex.: `"0"`, `"1"`), e cada valor é uma lista com exatamente 3 textos, nesta ordem: linha original, serviço e nome da regra.
 2. **Gere o `TimeStamp`** do momento do envio, com fuso horário (ex.: `2026-12-03T14:15:02.120391+00:00`).
 3. **Assine** com HMAC-SHA256 os bytes do corpo seguidos dos bytes do `TimeStamp`, usando a `SECRET_KEY`.
-4. **Envie** um `POST /` com os headers `Content-Type: application/json`, `TimeStamp` e `Signature`.
+4. **Envie** um `POST /` com os headers `Content-Type: application/json`, `Authorization: Bearer <token>`, `TimeStamp` e `Signature`.
 
 A assinatura vale para os **bytes exatos** enviados. Serialize o JSON uma única vez, assine esse resultado e envie o mesmo: se a biblioteca HTTP serializar de novo, um espaço diferente já causa `401`.
 
@@ -119,21 +157,41 @@ import requests
 
 URL = "http://localhost:8000"
 SECRET_KEY = "a-mesma-chave-do-.env-do-LogRelay"
+USUARIO, SENHA = "theo", "senha-do-usuario"
 
 sessao = requests.Session()  # reaproveita a conexão entre os batches
+token = None
+
+
+def novo_token():
+    resposta = sessao.post(f"{URL}/token", auth=(USUARIO, SENHA), timeout=5)
+    resposta.raise_for_status()
+    return resposta.json()["access_token"]
 
 
 def enviar(logs):
     """logs: lista de tuplas (linha, servico, nome_da_regra)"""
+    global token
     corpo = json.dumps({"batch": {str(i): list(log) for i, log in enumerate(logs)}}).encode("utf-8")
-    timestamp = datetime.now(timezone.utc).isoformat()
-    assinatura = hmac.new(SECRET_KEY.encode("utf-8"), corpo + timestamp.encode("utf-8"), hashlib.sha256).hexdigest()
-    resposta = sessao.post(
-        URL,
-        data=corpo,
-        headers={"Content-Type": "application/json", "TimeStamp": timestamp, "Signature": assinatura},
-        timeout=5,
-    )
+    for _ in range(2):
+        token = token or novo_token()
+        timestamp = datetime.now(timezone.utc).isoformat()
+        assinatura = hmac.new(SECRET_KEY.encode("utf-8"), corpo + timestamp.encode("utf-8"), hashlib.sha256).hexdigest()
+        resposta = sessao.post(
+            URL,
+            data=corpo,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+                "TimeStamp": timestamp,
+                "Signature": assinatura,
+            },
+            timeout=5,
+        )
+        if resposta.status_code == 401 and resposta.json()["detail"] == "Token inválido ou expirado":
+            token = None  # venceu ou foi revogado: pede outro e tenta de novo
+            continue
+        break
     resposta.raise_for_status()
     return resposta.json()
 
@@ -147,7 +205,8 @@ enviar([("[Sun Dec 04 06:43:34 2005] [notice] workerEnv.init() ok", "Apache", "e
 |---|---|---|
 | `200` | Batch enfileirado. O corpo devolve a lista de logs padronizados | Seguir para o próximo |
 | `400` | Algum item não tem os 3 campos | Corrigir o batch; reenviar igual não adianta |
-| `401` | `TimeStamp` ou `Signature` ausente, inválido ou vencido | Conferir a chave e o relógio |
+| `401` com `Token inválido ou expirado` | O token venceu ou foi revogado | Pedir outro em `POST /token` e reenviar |
+| `401` com outro motivo | Token ausente, ou `TimeStamp` ou `Signature` ausente, inválido ou vencido | Conferir o token, a chave e o relógio |
 | `422` | Corpo fora do formato esperado | Corrigir o JSON |
 | Erro de conexão, timeout ou `5xx` | A entrega não foi confirmada | Guardar o batch e reenviar depois, com `TimeStamp` e `Signature` novos |
 
@@ -226,10 +285,11 @@ Os três containers no mesmo Docker (Python 3.14, RabbitMQ 4.4.1), API em `fasta
 
 A API fala **HTTP puro**. Para uso fora de uma rede confiável, coloque um proxy com HTTPS na frente.
 
-O HMAC garante que o corpo e o `TimeStamp` vieram de quem conhece a chave e não foram alterados. Ele **não** garante:
+O JWT identifica o usuário que enviou, e o HMAC garante que o corpo e o `TimeStamp` vieram de quem conhece a `SECRET_KEY` e não foram alterados. Eles **não** garantem:
 
-- **Confidencialidade:** o conteúdo é legível na rede sem TLS.
-- **Identidade do cliente:** todos usam a mesma chave.
+- **Confidencialidade:** o conteúdo, a senha enviada ao `POST /token` e o próprio token são legíveis na rede sem TLS. Quem capturar um token pode usá-lo até ele vencer ou ser revogado.
+- **Separação entre agentes no HMAC:** todos usam a mesma `SECRET_KEY`; a identidade vem só do token.
+- **Proteção contra força bruta:** o `POST /token` não limita as tentativas de senha.
 - **Proteção contra replay:** uma requisição capturada pode ser reenviada dentro da janela de 5 minutos.
 - **Integridade do resto da requisição:** método, caminho e demais headers não são assinados.
 
@@ -238,7 +298,8 @@ Os relógios do cliente e do servidor precisam estar sincronizados (NTP).
 ## TODO
 - [ ] Bloquear replay dentro da janela de 5 minutos (guardar as assinaturas já usadas até expirarem e recusar as repetidas)
 - [x] Usar HMAC como verificador de autenticidade
-- [ ] Implementar JWT
+- [x] Implementar JWT (usuários com senha, `POST /token` e tokens revogáveis)
+- [ ] Limitar as tentativas de senha no `POST /token`
 - [x] Corrigir HMAC no teste.py: importar `hmac` e assinar bytes (`secret_key.encode()` e `json.dumps(payload).encode()`)
 - [x] Corrigir HMAC no main.py: calcular a assinatura sobre o corpo bruto (`await request.body()`) com a chave em bytes
 - [x] Ler o header `Signature` via `Security(api_assinatura_header)` em vez de comparar com o objeto `APIKeyHeader`
