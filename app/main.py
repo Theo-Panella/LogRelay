@@ -1,5 +1,5 @@
 from fastapi import FastAPI,  status, HTTPException, Depends, Security, Header, Request
-from fastapi.security import APIKeyHeader
+from fastapi.security import APIKeyHeader, HTTPBasic, HTTPBasicCredentials, HTTPBearer, HTTPAuthorizationCredentials
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from pydantic import BaseModel
@@ -11,18 +11,28 @@ import hashlib
 import hmac
 import json
 import aio_pika
+import jwt
+import secrets
+import time
+
+from app import usuarios
 
 load_dotenv() 
 
-if not all([os.getenv("SECRET_KEY"),os.getenv("RABBITMQ_SERVER"),os.getenv("RABBITMQ_USER"),os.getenv("RABBITMQ_PASSWORD"),os.getenv("RABBITMQ_PORT")]):
+if not all([os.getenv("SECRET_KEY"),os.getenv("JWT_SECRET"),os.getenv("RABBITMQ_SERVER"),os.getenv("RABBITMQ_USER"),os.getenv("RABBITMQ_PASSWORD"),os.getenv("RABBITMQ_PORT")]):
     print("=="*10)
-    print("Impossivel subir a API, verifique a secret key no .env e tente novamente")
+    print("Impossivel subir a API, verifique SECRET_KEY, JWT_SECRET e as variaveis do RabbitMQ no .env")
     print("=="*10)
     raise SystemExit()
 
 secret_key = os.getenv("SECRET_KEY")
 api_assinatura_header = APIKeyHeader(name="Signature", auto_error=False)
 time_stamp_received = APIKeyHeader(name="TimeStamp", auto_error=False)
+basic_auth = HTTPBasic()
+bearer_auth = HTTPBearer(auto_error=False)
+# Chave só do servidor: diferente da SECRET_KEY, que os agentes também têm
+jwt_secret = os.getenv("JWT_SECRET")
+JWT_EXPIRA_MINUTOS = int(os.getenv("JWT_EXPIRA_MINUTOS", "60"))
 # Fila FIFO em memória: o endpoint enfileira, o worker consome o mais antigo primeiro
 fila: asyncio.Queue[list[dict]] = asyncio.Queue()
 INTERVALO_RETRY = 5  # segundos entre tentativas quando o RabbitMQ falha
@@ -66,6 +76,16 @@ Serviço:      'Apache'
 Nome_pattern: 'teste-2'
 """
 
+# "def" (não async): o FastAPI roda numa thread, e o scrypt não trava o event loop
+def verify_usuario(credenciais: HTTPBasicCredentials = Security(basic_auth)) -> str:
+    if not usuarios.autenticar(credenciais.username, credenciais.password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Usuário ou senha inválidos",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+    return credenciais.username
+
 async def verify_auth(request: Request, assinatura_header: str = Security(api_assinatura_header), time_stamp: str = Security(time_stamp_received)) -> None:
     try:
         if not time_stamp or abs(datetime.now(timezone.utc) - datetime.fromisoformat(time_stamp)).total_seconds() >= 300:
@@ -92,6 +112,31 @@ async def verify_auth(request: Request, assinatura_header: str = Security(api_as
         )
 
 
+def verify_token(credenciais: HTTPAuthorizationCredentials | None = Security(bearer_auth)) -> str:
+    if credenciais is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token ausente",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    token_invalido = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Token inválido ou expirado",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    try:
+        claims = jwt.decode(
+            credenciais.credentials, jwt_secret, algorithms=["HS256"],
+            options={"require": ["sub", "jti", "iat", "exp"]},
+        )
+    except jwt.InvalidTokenError:
+        raise token_invalido
+    # Só vale se foi emitido por /token e não foi revogado
+    if not usuarios.token_ativo(claims["jti"], claims["sub"]):
+        raise token_invalido
+    return claims["sub"]
+
+
 async def integridade_batch(log: log_recebido):
     for campo in log.batch:
         if len(log.batch[campo]) != 3:
@@ -101,7 +146,7 @@ async def integridade_batch(log: log_recebido):
             )
     return "ok"
 
-@app.post("/",response_model=list[log_padronizado], dependencies=[Depends(verify_auth)])
+@app.post("/",response_model=list[log_padronizado], dependencies=[Depends(verify_auth), Depends(verify_token)])
 async def recebe_log(log: log_recebido, ib: str = Depends(integridade_batch)):
     resultado = []
     timestamp_atual = datetime.now(timezone.utc).isoformat()
@@ -165,6 +210,15 @@ async def envia_lote(channel: aio_pika.abc.AbstractChannel,
         message = aio_pika.Message(body=json.dumps(logs).encode("utf-8"), content_type="application/json")
         publicacoes.append(exchanges[servico].publish(message, routing_key=f"{servico}_key"))
     await asyncio.gather(*publicacoes)
+
+@app.post("/token")
+def emite_token(usuario: str = Depends(verify_usuario)):
+    agora = int(time.time())
+    expira = agora + JWT_EXPIRA_MINUTOS * 60
+    jti = secrets.token_hex(16)
+    token = jwt.encode({"sub": usuario, "jti": jti, "iat": agora, "exp": expira}, jwt_secret, algorithm="HS256")
+    usuarios.registrar_token(usuario, jti, agora, expira)
+    return {"access_token": token, "token_type": "bearer", "expires_in": expira - agora}
 
 @app.get("/")
 def ler_log():
