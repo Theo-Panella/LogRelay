@@ -27,6 +27,7 @@ jobs:
       - name: Run tests
         env:
           SECRET_KEY: chave-de-teste
+          JWT_SECRET: chave-jwt-de-teste-com-pelo-menos-32-bytes-123456789
           RABBITMQ_SERVER: localhost
           RABBITMQ_USER: guest
           RABBITMQ_PASSWORD: guest
