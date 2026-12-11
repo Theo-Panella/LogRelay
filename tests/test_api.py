@@ -3,13 +3,16 @@ import hashlib
 import hmac
 import json
 import os
+import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
+import jwt
 import pytest
 from fastapi.testclient import TestClient
 
-from app import main
+from app import main, usuarios
 
 SECRET_KEY = main.secret_key
 
@@ -29,10 +32,27 @@ def fila(monkeypatch):
     return nova
 
 
+@pytest.fixture(autouse=True)
+def banco(monkeypatch, tmp_path):
+    """Cada teste usa um banco SQLite novo, com o usuário 'theo'."""
+    monkeypatch.setattr(usuarios, "DB_PATH", str(tmp_path / "teste.db"))
+    usuarios.limpar_cache()
+    usuarios.criar_usuario("theo", "senha-certa")
+
+
 @pytest.fixture
 def client():
     # Sem "with": o lifespan não roda, então o worker não tenta conectar no RabbitMQ
     return TestClient(main.app)
+
+
+def pedir_token(client, usuario="theo", senha="senha-certa"):
+    return client.post("/token", auth=(usuario, senha))
+
+
+@pytest.fixture
+def token(client):
+    return pedir_token(client).json()["access_token"]
 
 
 def agora(delta_segundos=0):
@@ -43,7 +63,7 @@ def assinar(corpo: bytes, time_stamp: str, chave: str = SECRET_KEY) -> str:
     return hmac.new(chave.encode(), corpo + time_stamp.encode(), hashlib.sha256).hexdigest()
 
 
-def enviar(client, payload=PAYLOAD, time_stamp=None, chave=SECRET_KEY):
+def enviar(client, payload=PAYLOAD, time_stamp=None, chave=SECRET_KEY, token=None):
     corpo = json.dumps(payload).encode()
     time_stamp = time_stamp or agora()
     headers = {
@@ -51,6 +71,10 @@ def enviar(client, payload=PAYLOAD, time_stamp=None, chave=SECRET_KEY):
         "TimeStamp": time_stamp,
         "Signature": assinar(corpo, time_stamp, chave),
     }
+    if token is None:
+        token = pedir_token(client).json()["access_token"]
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     return client.post("/", content=corpo, headers=headers)
 
 
@@ -212,3 +236,165 @@ def test_worker_tenta_de_novo_apos_falha(monkeypatch, fila):
     assert envia.await_count == 2
     assert all(c.args[2] == lote for c in envia.await_args_list)
     connection.close.assert_awaited_once()
+
+
+
+# --- POST /token ---
+
+def test_token_emitido_e_registrado(client):
+    response = pedir_token(client)
+
+    assert response.status_code == 200
+    corpo = response.json()
+    assert corpo["token_type"] == "bearer"
+    assert corpo["expires_in"] == main.JWT_EXPIRA_MINUTOS * 60
+    claims = jwt.decode(corpo["access_token"], main.jwt_secret, algorithms=["HS256"])
+    assert claims["sub"] == "theo"
+    assert usuarios.token_ativo(claims["jti"], "theo")
+
+
+@pytest.mark.parametrize(
+    "usuario,senha", [("theo", "senha-errada"), ("ninguem", "senha-certa")], ids=["senha_errada", "usuario_inexistente"]
+)
+def test_token_credenciais_invalidas(client, usuario, senha):
+    response = pedir_token(client, usuario, senha)
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Usuário ou senha inválidos"
+    assert response.headers["WWW-Authenticate"] == "Basic"
+
+
+def test_token_sem_credenciais(client):
+    assert client.post("/token").status_code == 401
+
+
+def test_banco_nao_guarda_o_token(client, token):
+    with sqlite3.connect(usuarios.DB_PATH) as conn:
+        linhas = conn.execute("SELECT * FROM tokens").fetchall()
+        senha_hash = conn.execute("SELECT senha_hash FROM usuarios").fetchone()[0]
+    assert len(linhas) == 1
+    assert token not in str(linhas)
+    assert senha_hash.startswith("scrypt$") and "senha-certa" not in senha_hash
+
+
+# --- POST / : token JWT ---
+
+def test_post_sem_token(client, fila):
+    response = enviar(client, token="")
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Token ausente"
+    assert fila.empty()
+
+
+def test_post_com_basic_no_lugar_do_token(client, fila):
+    corpo = json.dumps(PAYLOAD).encode()
+    time_stamp = agora()
+    headers = {"TimeStamp": time_stamp, "Signature": assinar(corpo, time_stamp)}
+    response = client.post("/", content=corpo, headers=headers, auth=("theo", "senha-certa"))
+    assert response.status_code == 401
+    assert fila.empty()
+
+
+def forjar(claims, chave=None):
+    base = {"sub": "theo", "jti": "x" * 32, "iat": int(time.time()), "exp": int(time.time()) + 60}
+    return jwt.encode({**base, **claims}, chave or main.jwt_secret, algorithm="HS256")
+
+
+@pytest.mark.parametrize(
+    "token_ruim",
+    [
+        "nao-e-um-jwt",
+        lambda t: forjar(jwt.decode(t, main.jwt_secret, algorithms=["HS256"]), chave="outra-chave-com-pelo-menos-32-bytes!"),
+        lambda t: forjar({}),  # assinado certo, mas nunca emitido por /token
+        lambda t: forjar({"jti": jwt.decode(t, main.jwt_secret, algorithms=["HS256"])["jti"], "sub": "outro"}),
+        lambda t: jwt.encode({**jwt.decode(t, main.jwt_secret, algorithms=["HS256"]), "alg": "none"}, None, algorithm="none"),
+    ],
+    ids=["lixo", "chave_errada", "jti_desconhecido", "usuario_trocado", "alg_none"],
+)
+def test_post_token_invalido(client, fila, token, token_ruim):
+    if callable(token_ruim):
+        token_ruim = token_ruim(token)
+    response = enviar(client, token=token_ruim)
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Token inválido ou expirado"
+    assert fila.empty()
+
+
+def test_post_token_expirado(client, fila, monkeypatch):
+    monkeypatch.setattr(main, "JWT_EXPIRA_MINUTOS", 0)
+    token = pedir_token(client).json()["access_token"]
+    response = enviar(client, token=token)
+    assert response.status_code == 401
+    assert fila.empty()
+
+
+def test_post_token_revogado(client, fila, token):
+    assert enviar(client, token=token).status_code == 200
+    assert usuarios.revogar_tokens("theo") == 1
+
+    response = enviar(client, token=token)
+    assert response.status_code == 401
+    assert fila.qsize() == 1  # só o primeiro envio entrou
+
+
+def test_post_exige_hmac_mesmo_com_token(client, fila, token):
+    response = enviar(client, chave="chave-errada", token=token)
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Assinatura HMAC inválida"
+    assert fila.empty()
+
+
+# --- Cache de tokens ---
+
+def contar_consultas(monkeypatch):
+    """Conta as idas ao banco a partir deste ponto."""
+    chamadas = []
+    original = usuarios._conectar
+    monkeypatch.setattr(usuarios, "_conectar", lambda: chamadas.append(1) or original())
+    return chamadas
+
+
+def revogar_por_outro_processo():
+    """Como o CLI: muda o banco sem mexer no cache da API."""
+    with sqlite3.connect(usuarios.DB_PATH) as conn:
+        conn.execute("UPDATE tokens SET revogado = 1")
+
+
+def test_post_com_token_em_cache_nao_consulta_o_banco(client, token, monkeypatch):
+    consultas = contar_consultas(monkeypatch)
+
+    for _ in range(3):
+        assert enviar(client, token=token).status_code == 200
+
+    assert consultas == []
+
+
+def test_token_fora_do_cache_consulta_o_banco_uma_vez(client, token, monkeypatch):
+    usuarios.limpar_cache()  # como depois de reiniciar a API
+    consultas = contar_consultas(monkeypatch)
+
+    enviar(client, token=token)
+    enviar(client, token=token)
+
+    assert len(consultas) == 1
+
+
+def test_revogacao_externa_vale_quando_o_cache_vence(client, token, monkeypatch):
+    revogar_por_outro_processo()
+    assert enviar(client, token=token).status_code == 200  # ainda no cache
+
+    futuro = time.time() + usuarios.CACHE_TOKEN_SEGUNDOS + 1
+    monkeypatch.setattr(usuarios.time, "time", lambda: futuro)
+    assert enviar(client, token=token).status_code == 401
+
+
+def test_cache_desligado_revoga_na_hora(client, monkeypatch):
+    monkeypatch.setattr(usuarios, "CACHE_TOKEN_SEGUNDOS", 0)
+    token = pedir_token(client).json()["access_token"]
+    revogar_por_outro_processo()
+
+    assert enviar(client, token=token).status_code == 401
+
+
+def test_cache_nao_passa_do_vencimento_do_token(client):
+    usuarios.registrar_token("theo", "curto", int(time.time()), int(time.time()) + 5)
+    assert usuarios._cache_tokens["curto"][1] <= time.time() + 5
