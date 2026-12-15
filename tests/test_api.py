@@ -18,8 +18,8 @@ SECRET_KEY = main.secret_key
 
 PAYLOAD = {
     "batch": {
-        "0": ["[notice] workerEnv.init() ok", "Apache", "teste-2"],
-        "1": ["[error] mod_jk child in error state", "Nginx", "teste-3"],
+        "0": ["[notice] workerEnv.init() ok", "Apache", "teste-2", {"level": "notice"}],
+        "1": ["[error] mod_jk child in error state", "Nginx", "teste-3", {}],
     }
 }
 
@@ -93,7 +93,7 @@ def test_post_valido_padroniza_e_enfileira(client, fila):
 
     assert response.status_code == 200
     logs = response.json()
-    assert [(l["raw_log"], l["servico"], l["nome_pattern"]) for l in logs] == [
+    assert [(l["raw_log"], l["servico"], l["nome_pattern"], l["campos"]) for l in logs] == [
         tuple(v) for v in PAYLOAD["batch"].values()
     ]
     assert all(datetime.fromisoformat(l["TimeStamp_API"]).tzinfo for l in logs)
@@ -163,7 +163,7 @@ def test_assinatura_nao_ascii(client):
 
 # --- POST / : validação do corpo ---
 
-@pytest.mark.parametrize("campos", [["a", "b"], ["a", "b", "c", "d"]], ids=["2", "4"])
+@pytest.mark.parametrize("campos", [["a", "b"], ["a", "b", "c"], ["a", "b", "c", {}, "e"]], ids=["2", "3", "5"])
 def test_quantidade_de_campos_errada(client, fila, campos):
     response = enviar(client, {"batch": {"0": campos}})
     assert response.status_code == 400

@@ -55,13 +55,14 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 class log_recebido(BaseModel):
-    batch: dict[str, list[str]]
+    batch: dict[int, list[str | dict[str, str]]]
 
 class log_padronizado(BaseModel):
     TimeStamp_API : str
     raw_log: str
     servico: str
     nome_pattern: str
+    campos: dict
 
 class RabbitmqParams():
     localhost = os.getenv("RABBITMQ_SERVER")
@@ -139,7 +140,7 @@ def verify_token(credenciais: HTTPAuthorizationCredentials | None = Security(bea
 
 async def integridade_batch(log: log_recebido):
     for campo in log.batch:
-        if len(log.batch[campo]) != 3:
+        if len(log.batch[campo]) != 4:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, 
                 detail="Campos insuficientes"
@@ -155,7 +156,8 @@ async def recebe_log(log: log_recebido, ib: str = Depends(integridade_batch)):
             "TimeStamp_API": timestamp_atual,
             "raw_log": log.batch[post_batch][0],
             "servico": log.batch[post_batch][1],
-            "nome_pattern": log.batch[post_batch][2]
+            "nome_pattern": log.batch[post_batch][2],
+            "campos" : log.batch[post_batch][3]
         }
         resultado.append(padronizado)
     fila.put_nowait(resultado)  # o batch inteiro vira um item da fila

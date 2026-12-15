@@ -14,13 +14,13 @@ USUARIO, SENHA = "theo", "teste123"
 
 payload = {
     "batch" : { 
-        "0": ["[Sun Dec 04 06:43:34 2005] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties", "Apache", "teste-2"], 
-        "1": ["[Sun Dec 04 06:43:34 2005] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties", "Apache", "teste-2"], 
-        "2": ["[Sun Dec 04 06:43:34 2005] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties", "Apache", "teste-2"], 
-        "3": ["[Sun Dec 04 06:45:50 2005] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties", "Apache", "teste-2"], 
-        "4": ["[Sun Dec 04 06:45:50 2005] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties", "Apache", "teste-2"], 
-        "5": ["[Sun Dec 04 06:46:30 2005] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties", "Apache", "teste-2"], 
-        "6": ["[Sun Dec 04 06:46:30 2005] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties", "Apache", "teste-2"]
+        "0": ["[Sun Dec 04 06:43:34 2001] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties", "Apache", "teste-2", {"level": "notice"}], 
+        "1": ["[Sun Dec 04 06:43:34 2002] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties", "Apache", "teste-2", {"level": "notice"}], 
+        "2": ["[Sun Dec 04 06:43:34 2003] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties", "Apache", "teste-2", {"level": "notice"}], 
+        "3": ["[Sun Dec 04 06:45:50 2004] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties", "Apache", "teste-2", {"level": "notice"}], 
+        "4": ["[Sun Dec 04 06:45:50 2005] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties", "Apache", "teste-2", {"level": "notice"}], 
+        "5": ["[Sun Dec 04 06:46:30 2006] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties", "Apache", "teste-2", {"level": "notice"}], 
+        "6": ["[Sun Dec 04 06:46:30 2007] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties", "Apache", "teste-2", {"level": "notice"}]
     }
 }
 

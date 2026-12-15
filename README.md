@@ -91,10 +91,10 @@ A API fica em `http://localhost:8000`.
 | `POST /token` | Troca usuário e senha por um token JWT |
 | `GET /` | Status da API |
 
-Corpo do `POST`: cada item do batch tem a linha original, o serviço e o nome da regra.
+Corpo do `POST`: cada item do batch tem a linha original, o serviço, o nome da regra e os campos extraídos da linha (um objeto, vazio se a regra não extrai nada).
 
 ```json
-{"batch": {"0": ["[Sun Dec 04 06:43:34 2005] [notice] workerEnv.init() ok", "Apache", "teste-2"]}}
+{"batch": {"0": ["[Sun Dec 04 06:43:34 2005] [notice] workerEnv.init() ok", "Apache", "teste-2", {"level": "notice"}]}}
 ```
 
 Headers obrigatórios:
@@ -103,7 +103,7 @@ Headers obrigatórios:
 - `TimeStamp`: data e hora do envio em ISO 8601 **com fuso horário**
 - `Signature`: HMAC-SHA256 em hexadecimal, calculado com a `SECRET_KEY` sobre `corpo_bruto + TimeStamp`
 
-A API responde `401` se a autenticação falhar (inclusive `TimeStamp` a 5 minutos ou mais do relógio do servidor) e `400` se algum item não tiver os 3 campos. Veja [teste.py](teste.py) para um cliente de exemplo.
+A API responde `401` se a autenticação falhar (inclusive `TimeStamp` a 5 minutos ou mais do relógio do servidor) e `400` se algum item não tiver os 4 campos. Veja [teste.py](teste.py) para um cliente de exemplo.
 
 ### Usuários e tokens
 
@@ -138,7 +138,7 @@ Para não consultar o banco a cada envio, a API guarda em memória os tokens já
 Qualquer agente que fale HTTP pode enviar logs. A cada batch:
 
 0. **Peça um token** em `POST /token`, uma vez, e guarde-o até vencer.
-1. **Monte o corpo** em JSON. As chaves do `batch` são livres (ex.: `"0"`, `"1"`), e cada valor é uma lista com exatamente 3 textos, nesta ordem: linha original, serviço e nome da regra.
+1. **Monte o corpo** em JSON. As chaves do `batch` são livres (ex.: `"0"`, `"1"`), e cada valor é uma lista com exatamente 4 itens, nesta ordem: linha original, serviço e nome da regra (textos) e os campos extraídos (um objeto, `{}` se não houver).
 2. **Gere o `TimeStamp`** do momento do envio, com fuso horário (ex.: `2026-12-03T14:15:02.120391+00:00`).
 3. **Assine** com HMAC-SHA256 os bytes do corpo seguidos dos bytes do `TimeStamp`, usando a `SECRET_KEY`.
 4. **Envie** um `POST /` com os headers `Content-Type: application/json`, `Authorization: Bearer <token>`, `TimeStamp` e `Signature`.
@@ -170,7 +170,7 @@ def novo_token():
 
 
 def enviar(logs):
-    """logs: lista de tuplas (linha, servico, nome_da_regra)"""
+    """logs: lista de tuplas (linha, servico, nome_da_regra, campos)"""
     global token
     corpo = json.dumps({"batch": {str(i): list(log) for i, log in enumerate(logs)}}).encode("utf-8")
     for _ in range(2):
@@ -196,7 +196,7 @@ def enviar(logs):
     return resposta.json()
 
 
-enviar([("[Sun Dec 04 06:43:34 2005] [notice] workerEnv.init() ok", "Apache", "exemplo")])
+enviar([("[Sun Dec 04 06:43:34 2005] [notice] workerEnv.init() ok", "Apache", "exemplo", {"level": "notice"})])
 ```
 
 ### Respostas
@@ -204,7 +204,7 @@ enviar([("[Sun Dec 04 06:43:34 2005] [notice] workerEnv.init() ok", "Apache", "e
 | Status | Significado | O que o agente deve fazer |
 |---|---|---|
 | `200` | Batch enfileirado. O corpo devolve a lista de logs padronizados | Seguir para o próximo |
-| `400` | Algum item não tem os 3 campos | Corrigir o batch; reenviar igual não adianta |
+| `400` | Algum item não tem os 4 campos | Corrigir o batch; reenviar igual não adianta |
 | `401` com `Token inválido ou expirado` | O token venceu ou foi revogado | Pedir outro em `POST /token` e reenviar |
 | `401` com outro motivo | Token ausente, ou `TimeStamp` ou `Signature` ausente, inválido ou vencido | Conferir o token, a chave e o relógio |
 | `422` | Corpo fora do formato esperado | Corrigir o JSON |
@@ -223,7 +223,7 @@ O worker publica **uma mensagem por serviço em cada batch**: uma lista JSON com
 
 ```json
 [
-  {"TimeStamp_API": "2026-12-03T14:15:02.120391+00:00", "raw_log": "...", "servico": "Apache", "nome_pattern": "teste-2"}
+  {"TimeStamp_API": "2026-12-03T14:15:02.120391+00:00", "raw_log": "...", "servico": "Apache", "nome_pattern": "teste-2", "campos": {"level": "notice"}}
 ]
 ```
 
@@ -305,7 +305,7 @@ Os relógios do cliente e do servidor precisam estar sincronizados (NTP).
 - [x] Ler o header `Signature` via `Security(api_assinatura_header)` em vez de comparar com o objeto `APIKeyHeader`
 - [x] Falhar na inicialização se `SECRET_KEY` não estiver definida (`load_dotenv()` antes da verificação)
 - [x] Adicionar `TimeStamp_API` ao modelo `log_padronizado` (hoje é descartado pelo `response_model`)
-- [x] Validar o formato do batch (3 campos) para evitar `IndexError`
+- [x] Validar o formato do batch (4 campos) para evitar `IndexError`
 - [x] Parar de enviar a chave no header `Authorization` quando o HMAC estiver funcionando
 - [x] Remover os `print` que exibiam a assinatura esperada no log
 - [x] Importar `json` no main.py e serializar o payload antes do `basic_publish`
