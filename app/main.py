@@ -55,14 +55,14 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 class log_recebido(BaseModel):
-    batch: dict[int, list[str | dict[str, str]]]
+    batch: dict[int, list[str | dict[str, str | None]]]
 
 class log_padronizado(BaseModel):
     TimeStamp_API : str
     raw_log: str
     servico: str
     nome_pattern: str
-    campos: dict
+    campos: dict[str, str | None]
 
 class RabbitmqParams():
     localhost = os.getenv("RABBITMQ_SERVER")
